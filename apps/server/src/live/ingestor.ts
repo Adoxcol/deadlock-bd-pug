@@ -1,5 +1,12 @@
 import { applyLiveEvent, emptyState, isStale, mapFrame, redactForPublic, type LiveMatchState, type MapDot } from './normalize.js';
+import { LiveRecorder } from './recording.js';
+import { readSse } from './sse.js';
 import type { Hub } from '../realtime/hub.js';
+
+export interface LiveManagerOptions {
+  /** When set, every raw upstream event is also written to `<dir>/match-<deadlockMatchId>-<stamp>.ndjson.gz` (observer test kit). */
+  recordDir?: string;
+}
 
 export interface LiveView { state: LiveMatchState | null; map: MapDot[]; stale: boolean; publicDelaySec: number }
 
@@ -12,7 +19,8 @@ export class LiveManager {
   private states = new Map<string, LiveMatchState>();
   private aborts = new Map<string, AbortController>();
   private history = new Map<string, Array<{ at: number; state: LiveMatchState }>>();
-  constructor(private hub: Hub, private liveEventsUrl: string | undefined, private publicDelaySec: number, private onEnd: (matchId: string, s: LiveMatchState) => void = () => {}) {
+  private recorders = new Map<string, LiveRecorder>();
+  constructor(private hub: Hub, private liveEventsUrl: string | undefined, private publicDelaySec: number, private onEnd: (matchId: string, s: LiveMatchState) => void = () => {}, private opts: LiveManagerOptions = {}) {
     setInterval(() => this.tickPublic(), 2000).unref();
   }
 
@@ -27,7 +35,15 @@ export class LiveManager {
     if (!this.liveEventsUrl || this.aborts.has(internalId)) return !!this.liveEventsUrl;
     const ac = new AbortController(); this.aborts.set(internalId, ac);
     this.states.set(internalId, emptyState(internalId));
-    void this.consume(internalId, `${this.liveEventsUrl}/v1/matches/${deadlockMatchId}/live/demo/events`, ac.signal);
+    const url = `${this.liveEventsUrl}/v1/matches/${deadlockMatchId}/live/demo/events`;
+    if (this.opts.recordDir) {
+      try {
+        const rec = new LiveRecorder(this.opts.recordDir, `match-${deadlockMatchId}`, { source: 'LiveManager', internalId, deadlockMatchId, streamUrl: url });
+        this.recorders.set(internalId, rec);
+        console.info(`[live] ${internalId} recording raw events to ${rec.path}`);
+      } catch (e) { console.warn(`[live] ${internalId} recording disabled: ${(e as Error).message}`); }
+    }
+    void this.consume(internalId, url, ac.signal);
     return true;
   }
 
@@ -35,22 +51,16 @@ export class LiveManager {
     try {
       const res = await fetch(url, { signal, headers: { Accept: 'text/event-stream' } });
       if (!res.ok || !res.body) throw new Error(`live-events ${res.status}`);
-      const dec = new TextDecoder(); let buf = ''; let ev = 'message'; let data = '';
-      for await (const chunk of res.body as unknown as AsyncIterable<Uint8Array>) {
-        buf += dec.decode(chunk, { stream: true });
-        let nl: number;
-        while ((nl = buf.indexOf('\n')) >= 0) {
-          const line = buf.slice(0, nl).replace(/\r$/, ''); buf = buf.slice(nl + 1);
-          if (line.startsWith('event:')) ev = line.slice(6).trim();
-          else if (line.startsWith('data:')) data += line.slice(5).trim();
-          else if (line === '') { if (data) this.ingest(id, ev, data); ev = 'message'; data = ''; }
-        }
-      }
+      await readSse(res.body as unknown as AsyncIterable<Uint8Array>, (ev, data) => {
+        this.recorders.get(id)?.event(ev, data);
+        this.ingest(id, ev, data);
+      });
       if (!this.states.get(id)?.completed) throw new Error('stream closed early');
     } catch (e) {
       if (signal.aborted) return;
       const wait = Math.min(30_000, 1000 * 2 ** attempt);
       console.warn(`[live] ${id} reconnect in ${wait}ms: ${(e as Error).message}`);
+      this.recorders.get(id)?.note('_reconnect', { attempt: attempt + 1, error: (e as Error).message, waitMs: wait });
       if (attempt > 8) { this.stop(id); return; }
       await new Promise((r) => setTimeout(r, wait));
       return this.consume(id, url, signal, attempt + 1);
@@ -73,7 +83,11 @@ export class LiveManager {
   /** Simulation: create state without upstream. */
   startSimulated(id: string) { this.states.set(id, emptyState(id, true)); }
 
-  stop(id: string) { this.aborts.get(id)?.abort(); this.aborts.delete(id); }
+  stop(id: string) {
+    this.aborts.get(id)?.abort(); this.aborts.delete(id);
+    const rec = this.recorders.get(id);
+    if (rec) { this.recorders.delete(id); void rec.close({ completed: this.states.get(id)?.completed ?? false }); }
+  }
 
   /** Moderator sees the current frame. Everyone else sees the newest frame old enough to have passed the delay. A finished match is no longer sensitive. */
   private view(id: string, moderator: boolean): LiveView | null {

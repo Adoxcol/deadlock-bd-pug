@@ -20,7 +20,8 @@ apps/server   Fastify + WebSocket + Prisma (Postgres) + Redis + discord.js; also
   src/draft/      engine.ts (pure rules), service.ts (locks, timers, broadcast), providers.ts
   src/lobby/      Deadlock custom lobbies via the deadlock-api bot (create, webhook, polling)
   src/tracker/    identifier classification, deadlock-api client
-  src/live/       live-events SSE ingestion + normalisation
+  src/live/       live-events SSE ingestion + normalisation; optional raw recording (LIVE_RECORD_DIR)
+  src/observer/   Smart Observer Phase 0 test kit CLI (record, probe, analyze), see docs/OBSERVER_TEST_KIT.md
   src/results/    idempotent result processing → rating
   src/discord/    bot commands, notification outbox
   src/sim/        development simulator
@@ -41,6 +42,7 @@ TEST_DATABASE_URL=postgresql://… npm test        # also runs the Postgres inte
 cd apps/server && npx tsc --noEmit  # typecheck the server
 cd apps/web && npx vue-tsc --noEmit # typecheck the web app
 cd apps/server && npx prisma migrate dev --name <change>   # after editing schema.prisma
+npm run observer -- analyze <recording>   # observer test kit, see docs/OBSERVER_TEST_KIT.md
 ```
 
 Before you say you're done, all of these must pass: both typechecks, `npm test`, and `cd apps/web && npx vite build`. For UI changes, also look at the page at **390px and desktop width**.

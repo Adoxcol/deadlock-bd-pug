@@ -110,7 +110,7 @@ export async function buildApp(cfg: Config, opts: { discordSender?: Sender | nul
   const live = new LiveManager(hub, cfg.LIVE_EVENTS_URL, cfg.PUBLIC_LIVE_DELAY_SEC, (id, s) => {
     void db.match.update({ where: { id }, data: { trackingState: s.simulated ? 'MATCH_COMPLETED' : 'MATCH_DATA_PENDING', endedAt: new Date(), durationSec: s.gameTime ? Math.round(s.gameTime) : null } }).catch(() => {});
     hub.publish('dashboard', 'match.updated', { id });
-  });
+  }, { recordDir: cfg.LIVE_RECORD_DIR });
 
   /** A Deadlock match is known to be running for this row: start live tracking and tell everyone. Idempotent. */
   async function onMatchStarted(matchRowId: string) {

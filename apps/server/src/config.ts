@@ -19,6 +19,8 @@ const schema = z.object({
   DEADLOCK_API_URL: z.string().url().default('https://api.deadlock-api.com'),
   DEADLOCK_API_KEY: z.string().optional(),
   LIVE_EVENTS_URL: z.string().url().optional(),
+  /** Observer test kit: when set, raw live-events for every tracked match are also saved here as gzipped NDJSON. Contains Steam IDs and names. */
+  LIVE_RECORD_DIR: z.string().min(1).optional().catch(undefined),
   /** deadlock-api ServerRegion (snake_case), e.g. singapore, hong_kong, japan, eu_london. */
   DEADLOCK_LOBBY_REGION: z.string().regex(/^[a-z_]+$/).default('singapore'),
   PUBLIC_LIVE_DELAY_SEC: z.coerce.number().default(120),

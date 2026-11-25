@@ -1,9 +1,19 @@
 /**
  * Normalizes deadlock-api live-events SSE payloads (see live-events/README.md upstream)
  * into a compact match state. Unknown metrics stay `null` — never coerced to 0.
+ *
+ * Event names: upstream emits `{entity_type}_entity_{create|update|delete|leave}` (strum
+ * snake_case of its Delta enum), while its README advertises `_created/_updated/_deleted`.
+ * Both spellings are accepted. `hero_killed` carries `entindex_victim` / `entindex_attacker`,
+ * which are pawn entity indices; they are resolved to controller indices (the keys of
+ * `players`) as `detail.victim` / `detail.attacker` when the pawn is known.
  */
 export interface LivePlayer {
-  entityIndex: number; steamId: string | null; name: string | null; team: number | null; heroId: number | null;
+  /** Controller entity index (key of `players`). */
+  entityIndex: number;
+  /** Hero pawn entity index, learned from the pawn's `controller` handle. */
+  pawnIndex: number | null;
+  steamId: string | null; name: string | null; team: number | null; heroId: number | null;
   kills: number | null; deaths: number | null; assists: number | null;
   /** Soul total. Live-events reports this as `net_worth`; the two fields stay equal. */
   netWorth: number | null; souls: number | null; heroDamage: number | null;
@@ -35,6 +45,25 @@ function pushTimeline(s: LiveMatchState, e: TimelineEvent): boolean {
   return true;
 }
 
+const DELTAS: Record<string, 'created' | 'updated' | 'deleted' | 'left'> = {
+  create: 'created', created: 'created', update: 'updated', updated: 'updated', delete: 'deleted', deleted: 'deleted', leave: 'left',
+};
+
+/** Splits `player_pawn_entity_update` into its entity type and a normalized delta. Null for non-entity events. */
+export function parseEntityEventName(name: string): { type: string; delta: 'created' | 'updated' | 'deleted' | 'left' } | null {
+  const m = /^(.+)_entity_(create|created|update|updated|delete|deleted|leave)$/.exec(name);
+  if (!m) return null;
+  return { type: m[1]!, delta: DELTAS[m[2]!]! };
+}
+
+/** Resolves an entity index from a kill message to a controller index (the `players` key). */
+function playerIndexFor(s: LiveMatchState, entindex: number | null): number | null {
+  if (entindex === null || entindex < 0) return null;
+  const byPawn = Object.values(s.players).find((p) => p.pawnIndex === entindex);
+  if (byPawn) return byPawn.entityIndex;
+  return s.players[entindex] ? entindex : null;
+}
+
 /** Applies one event in place. Returns true if state changed. Idempotent for duplicate events. */
 export function applyLiveEvent(s: LiveMatchState, name: string, data: Record<string, unknown>, now = Date.now()): boolean {
   const tick = num(data.tick) ?? s.lastTick;
@@ -45,17 +74,25 @@ export function applyLiveEvent(s: LiveMatchState, name: string, data: Record<str
   if (name === 'end') { s.completed = true; return pushTimeline(s, { key: 'end', tick, gameTime, kind: 'end', detail: {} }) || true; }
   if (name === 'banned_heroes' && Array.isArray(data.banned_hero_ids)) { s.bannedHeroIds = data.banned_hero_ids.filter((x): x is number => typeof x === 'number'); return true; }
   if (name === 'hero_killed') {
-    return pushTimeline(s, { key: `kill:${tick}:${String(data.victim ?? data.victim_entity ?? '')}:${String(data.attacker ?? '')}`, tick, gameTime, kind: 'kill', detail: data });
+    const rawVictim = num(data.entindex_victim) ?? num(data.victim) ?? num(data.victim_entity);
+    const rawAttacker = num(data.entindex_attacker) ?? num(data.attacker);
+    const detail: Record<string, unknown> = { ...data };
+    const victim = playerIndexFor(s, rawVictim); const attacker = playerIndexFor(s, rawAttacker);
+    if (victim !== null) detail.victim = victim; else delete detail.victim;
+    if (attacker !== null) detail.attacker = attacker; else delete detail.attacker;
+    return pushTimeline(s, { key: `kill:${tick}:${String(rawVictim ?? '')}:${String(rawAttacker ?? '')}`, tick, gameTime, kind: 'kill', detail });
   }
-  const m = /^(.+)_entity_(created|updated|deleted)$/.exec(name);
-  if (!m) return false;
-  const [, type, delta] = m as unknown as [string, string, string];
+  const parsed = parseEntityEventName(name);
+  if (!parsed) return false;
+  const { type, delta } = parsed;
   const idx = num(data.entity_index);
 
   if (type === 'player_controller' && idx !== null) {
     const prev = s.players[idx];
     if (prev && tick < prev.lastTick) return false; // out-of-order
-    const p: LivePlayer = prev ?? { entityIndex: idx, steamId: null, name: null, team: null, heroId: null, kills: null, deaths: null, assists: null, netWorth: null, souls: null, heroDamage: null, health: null, level: null, position: null, lastTick: tick };
+    const p: LivePlayer = prev ?? { entityIndex: idx, pawnIndex: null, steamId: null, name: null, team: null, heroId: null, kills: null, deaths: null, assists: null, netWorth: null, souls: null, heroDamage: null, health: null, level: null, position: null, lastTick: tick };
+    // While a hero is dead the controller's pawn points at an observer pawn, so only use it until a hero pawn reports in.
+    if (p.pawnIndex === null) p.pawnIndex = num(data.pawn);
     if (data.steam_id !== undefined) p.steamId = String(data.steam_id);
     if (typeof data.steam_name === 'string') p.name = data.steam_name;
     p.team = num(data.team) ?? p.team; p.heroId = num(data.hero_id) ?? p.heroId;
@@ -67,10 +104,15 @@ export function applyLiveEvent(s: LiveMatchState, name: string, data: Record<str
     return true;
   }
   if (type === 'player_pawn') {
-    const hero = num(data.hero_id);
-    const p = Object.values(s.players).find((x) => hero !== null && x.heroId === hero) ?? (idx !== null ? s.players[idx] : undefined);
+    const hero = num(data.hero_id); const ctrl = num(data.controller);
+    const all = Object.values(s.players);
+    const p = (ctrl !== null ? s.players[ctrl] : undefined)
+      ?? (idx !== null ? all.find((x) => x.pawnIndex === idx) : undefined)
+      ?? all.find((x) => hero !== null && x.heroId === hero)
+      ?? (idx !== null ? s.players[idx] : undefined);
     if (!p) return false;
     let changed = false;
+    if (idx !== null && ctrl !== null && p.pawnIndex !== idx) { p.pawnIndex = idx; changed = true; }
     if (Array.isArray(data.position)) { p.position = data.position as [number, number, number]; changed = true; }
     const hp = num(data.health); if (hp !== null) { p.health = hp; changed = true; }
     const lvl = num(data.level); if (lvl !== null) { p.level = lvl; changed = true; }

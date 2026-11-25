@@ -9,7 +9,8 @@
     "test": "vitest run",
     "typecheck": "tsc --noEmit",
     "db:migrate": "prisma migrate deploy",
-    "db:generate": "prisma generate"
+    "db:generate": "prisma generate",
+    "observer": "tsx src/observer/cli.ts"
   },
   "dependencies": {
     "@fastify/cookie": "^11.1.5",
