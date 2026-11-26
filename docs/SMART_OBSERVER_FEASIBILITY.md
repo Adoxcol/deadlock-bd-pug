@@ -222,6 +222,11 @@ Key decisions:
 - **The agent is dumb on purpose:** it executes, acknowledges, reports console errors and heartbeats. If it loses the server it stops
   issuing commands, leaving the human with the keyboard. It only opens an outbound connection, so the observer PC needs no open ports.
 
+(As built, the agent went the other way: it's a standalone spectator. `observer spectate` runs the director itself on the observer PC,
+reads live-events directly and drives the client over netcon, so it needs no server connection, database or Redis. The fail-safes
+stayed: it holds on stale telemetry, an unknown picture delay, a console that stops answering, or an operator pause. The server's
+shadow mode and console remain for staff watching from the site. See [OBSERVER.md](OBSERVER.md) §7.)
+
 ---
 
 ## 7. Recommended director algorithms
@@ -375,8 +380,9 @@ WebSocket, `observer:<id>` topic), `auth/rbac.ts` (roster-excluded observer acce
 **Create:** `apps/server/src/live/recording.ts` (done, Phase 0 kit); `apps/server/src/observer/` — `frames.ts`, `engagements.ts`, `scoring.ts`,
 `director.ts`, `profiles.ts`, `metrics.ts`, `camera.ts` (shadow controller), `replay.ts`, `run.ts`, `service.ts` (live shadow mode) and
 `access.ts`, with the director hook in `live/ingestor.ts`, the observer routes and `observer:<id>` topic in `app.ts` and the
-roster-excluded rule in `auth/rbac.ts` (done, see [OBSERVER.md](OBSERVER.md)); `sync.ts` and the agent controller still to come; tests in
-`apps/server/test/observer.*.test.ts` with recorded fixtures (labelled as test data); `apps/observer-agent/` (new workspace);
+roster-excluded rule in `auth/rbac.ts` (done, see [OBSERVER.md](OBSERVER.md)); `sync.ts`, `netcon.ts`, `agent.ts` and `spectate.ts` (done:
+the standalone spectator, run as `npm run observer -- spectate` from `apps/server` rather than a new `apps/observer-agent/` workspace);
+tests in `apps/server/test/observer.*.test.ts` with synthetic fixtures (labelled as test data);
 `apps/web/src/pages/ObserverConsole.vue` (done as one page: on air, controls, rosters, fights, decision log, metrics) and later
 `apps/web/src/components/observer/` (`TacticalMap`, `SyncHealth`, `ProfileEditor`, still to come); `docs/OBSERVER.md`.
 
@@ -437,6 +443,10 @@ roster-excluded rule in `auth/rbac.ts` (done, see [OBSERVER.md](OBSERVER.md)); `
 | G7 | Does `spec_autodirector 1` do anything in playcast? | 5 minutes in a public Watch-tab match |
 
 G3, G4 and G7 can be tried today on public Watch-tab matches and replays. Only G1, G2 and G5 need your own lobby.
+
+**G3, first try (November 2026, one PC):** Deadlock started through Steam with `-netconport 2121` loaded, but nothing ever listened
+on the port. That launch had no `-condebug`, so the log gave no reason. The launcher now adds `-condebug` and reads the log for one
+([OBSERVER.md](OBSERVER.md) §7). Not a final answer yet: `-vconport` and the keybind fallback remain.
 
 **Test kit:** [OBSERVER_TEST_KIT.md](OBSERVER_TEST_KIT.md) (`npm run observer -- record | probe | analyze`). The director core that
 the recordings feed is in [OBSERVER.md](OBSERVER.md) (`npm run observer -- replay`, shadow mode, untuned until real recordings exist).

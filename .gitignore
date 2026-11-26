@@ -8,3 +8,4 @@ dump.rdb
 
 # Observer test kit output (contains Steam IDs and names)
 recordings/
+observer-settings.json

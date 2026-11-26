@@ -1,0 +1,260 @@
+import net from 'node:net';
+import { afterEach, describe, expect, it } from 'vitest';
+import { SpectatorAgent, type AgentLink, type AgentNote } from '../src/observer/agent.js';
+import { targetCommand, type Targeting } from '../src/observer/camera.js';
+import { NetconLink, type NetconState } from '../src/observer/netcon.js';
+import { DEFAULT_PROFILE } from '../src/observer/profiles.js';
+import { PlaybackClock } from '../src/observer/sync.js';
+import { syntheticRecording } from './fixtures/observerSynthetic.js';
+
+// SYNTHETIC TEST DATA only: the fixture is a made-up 15 s match, and the consoles below are local fakes.
+
+class FakeLink implements AgentLink {
+  verified = true;
+  sent: string[] = [];
+  send(c: string) { if (!this.verified) return false; this.sent.push(c); return true; }
+}
+
+/** The agents' fake wall clock (ms), moved by `play`. */
+let fakeNow = 0;
+
+/** Plays the synthetic match through an agent on a fake clock (receipt time = 1000 ms + game time), ticking every 100 ms. */
+function play(o: { leadSec?: number | null; targeting?: Targeting; link?: FakeLink; untilMs?: number; agent?: SpectatorAgent; fromMs?: number } = {}) {
+  const link = o.link ?? new FakeLink();
+  const notes: AgentNote[] = [];
+  const agent = o.agent ?? new SpectatorAgent({
+    profile: DEFAULT_PROFILE, link, targeting: o.targeting ?? { by: 'slot', offset: 0 },
+    clock: new PlaybackClock({ fixedLeadSec: o.leadSec ?? null }), onNote: (n) => notes.push(n), now: () => fakeNow,
+  });
+  const lines = syntheticRecording().filter((l) => !l.e.startsWith('_'));
+  const until = o.untilMs ?? 20_000;
+  let i = 0;
+  for (let now = o.fromMs ?? 0; now <= until; now += 100) {
+    while (i < lines.length && lines[i]!.t <= now) { const l = lines[i++]!; if (l.t > (o.fromMs ?? -1)) agent.event(l.e, l.d as Record<string, unknown>, l.t); }
+    fakeNow = now; agent.tick(now);
+  }
+  return { agent, link, notes, sent: notes.filter((n): n is Extract<AgentNote, { kind: 'sent' }> => n.kind === 'sent') };
+}
+
+describe('observer playback clock (synthetic telemetry)', () => {
+  it('maps ticks to game time across a pause and carries the edge forward for a few seconds', () => {
+    const c = new PlaybackClock();
+    c.telemetry(640, 10, 1000);
+    c.telemetry(1280, 15, 2000); // 10 s of ticks but only 5 s of game time: a 5 s pause
+    expect(c.timeOfTick(768)).toBeCloseTo(12);
+    expect(c.timeOfTick(1600)).toBeCloseTo(20);
+    expect(c.edge(2000)).toBeCloseTo(15);
+    expect(c.edge(4500)).toBeCloseTo(17.5);
+    expect(c.edge(60_000)).toBeCloseTo(20); // capped at 5 s past the newest telemetry
+  });
+
+  it('measures the lead from console playback ticks while they keep coming', () => {
+    const c = new PlaybackClock({ fixedLeadSec: 9 });
+    c.telemetry(64 * 100, 100, 10_000);
+    expect(c.consoleTick(64 * 97, 10_000)).toBeCloseTo(3);
+    c.consoleTick(64 * 98, 11_000); // edge 101, picture 98
+    expect(c.lead(11_000)).toMatchObject({ source: 'console', samples: 2 });
+    expect(c.lead(11_000)!.sec).toBeCloseTo(3);
+    expect(c.clientTime(11_000)).toBeCloseTo(98);
+    expect(c.consoleStalled(15_000)).toBe(false);
+    expect(c.consoleStalled(22_000)).toBe(true);
+    expect(c.lead(22_000)).toMatchObject({ source: 'fixed', sec: 9 }); // stale console ticks no longer count
+  });
+
+  it('matches an operator mark to a recent kill, and the latest manual source wins', () => {
+    const c = new PlaybackClock();
+    expect(c.mark(1000)).toBeNull(); // no telemetry yet
+    c.telemetry(null, 20, 1000); c.kill(20, 1000);
+    c.telemetry(null, 24, 5000);
+    expect(c.mark(5000)).toEqual({ leadSec: 4, killTime: 20 });
+    expect(c.lead(5000)).toMatchObject({ source: 'marks', sec: 4 });
+    c.setFixed(2);
+    expect(c.lead(5000)).toMatchObject({ source: 'fixed', sec: 2 });
+    c.setFixed(null);
+    expect(c.lead(5000)).toBeNull();
+    c.telemetry(null, 60, 60_000);
+    expect(c.mark(60_000)).toBeNull(); // the only kill is older than the 30 s window
+  });
+});
+
+describe('observer camera targeting', () => {
+  it('builds spec_player by slot (with an offset) or by quoted name, and refuses unsafe names', () => {
+    expect(targetCommand({ by: 'slot', offset: 0 }, { slot: 7, name: 'Cy' })).toBe('spec_player 7');
+    expect(targetCommand({ by: 'slot', offset: -1 }, { slot: 7, name: 'Cy' })).toBe('spec_player 6');
+    expect(targetCommand({ by: 'slot', offset: 0 }, { slot: null, name: 'Cy' })).toBeNull();
+    expect(targetCommand({ by: 'name' }, { slot: 7, name: 'Cy' })).toBe('spec_player "Cy"');
+    expect(targetCommand({ by: 'name' }, { slot: 7, name: 'a"; quit' })).toBeNull();
+    expect(targetCommand({ by: 'name' }, undefined)).toBeNull();
+  });
+});
+
+describe('observer spectator agent (synthetic match, fake console)', () => {
+  it('holds while the picture delay is unknown', () => {
+    const { link, agent } = play({ untilMs: 12_000 });
+    expect(link.sent).toEqual([]);
+    expect(agent.hold?.reason).toBe('sync');
+  });
+
+  it('cuts as the picture reaches each decision, a little ahead of the action', () => {
+    const { sent, link, agent } = play({ leadSec: 3, untilMs: 15_000 });
+    expect(sent.length).toBeGreaterThan(0);
+    const switches = agent.run.result().log.filter((d) => d.action === 'switch');
+    // Each cut is the director's switch, sent when the picture (3 s behind) is about 1.5 s short of it.
+    for (const s of sent) {
+      expect(switches).toContain(s.decision);
+      expect(s.lateSec!).toBeGreaterThan(-1.75);
+      expect(s.lateSec!).toBeLessThan(-1.25);
+      expect(s.at - (1000 + s.decision.time * 1000)).toBeGreaterThanOrEqual(1300);
+    }
+    const slots = new Map(agent.run.rosterEntries().map((r) => [r.controller, r.slot]));
+    expect(link.sent).toEqual(sent.map((s) => `spec_player ${slots.get(s.controller)}`));
+  });
+
+  it('targets by name when asked', () => {
+    const { sent, link, agent } = play({ leadSec: 3, targeting: { by: 'name' }, untilMs: 15_000 });
+    expect(link.sent).toEqual(sent.map((s) => `spec_player "${agent.hero(s.controller)!.name}"`));
+  });
+
+  it('holds when telemetry arrives after the picture (a real-time spectator)', () => {
+    const { link, agent } = play({ leadSec: -6, untilMs: 12_000 });
+    expect(link.sent).toEqual([]);
+    expect(agent.hold?.reason).toBe('late');
+  });
+
+  it("sends nothing until the console answers, then the current target", () => {
+    const link = new FakeLink(); link.verified = false;
+    const first = play({ leadSec: 3, link, untilMs: 8000 });
+    expect(link.sent).toEqual([]);
+    expect(first.agent.hold?.reason).toBe('link');
+    link.verified = true;
+    first.agent.tick(8100);
+    expect(link.sent).toHaveLength(1);
+    expect(link.sent[0]).toBe(`spec_player ${first.agent.hero(first.agent.wanted!.controller)!.slot}`);
+  });
+
+  it('pauses for the operator and sends the current target again on resume', () => {
+    const { agent, link } = play({ leadSec: 3, untilMs: 8000 });
+    const before = link.sent.length;
+    expect(before).toBeGreaterThan(0);
+    agent.pause();
+    expect(agent.hold?.reason).toBe('operator');
+    play({ agent, fromMs: 8000, untilMs: 12_000 });
+    expect(link.sent).toHaveLength(before);
+    agent.resume();
+    expect(link.sent).toHaveLength(before + 1);
+    expect(link.sent.at(-1)).toBe(`spec_player ${agent.hero(agent.wanted!.controller)!.slot}`);
+  });
+
+  it('sends an operator take at once, even before the picture delay is known', () => {
+    const { agent, link } = play({ untilMs: 5000 });
+    expect(link.sent).toEqual([]);
+    agent.command({ kind: 'take', target: 4 }, 5000);
+    expect(link.sent).toEqual(['spec_player 8']);
+    agent.command({ kind: 'release' }, 5100);
+    expect(agent.hold?.reason).toBe('sync');
+    expect(() => agent.command({ kind: 'take', target: 99 }, 5200)).toThrow(/not in this match/);
+  });
+
+  it('reads the console: playback ticks set the delay, a broken playcast or a refused spec_player holds', () => {
+    const { agent, link } = play({ untilMs: 6000 });
+    const edge = agent.clock.edge(6000)!;
+    agent.consoleLine(`0.00, Tick: ${Math.round((edge - 2) * 64)}. playcast: Play delta Fragment 12`, 6000);
+    expect(agent.clock.lead(6000)).toMatchObject({ source: 'console' });
+    expect(agent.clock.lead(6000)!.sec).toBeCloseTo(2, 1);
+    agent.tick(6000);
+    expect(agent.hold).toBeNull();
+    expect(link.sent.length).toBeGreaterThan(0);
+
+    agent.consoleLine('Playcast cannot retrieve fragment 13', 6100);
+    agent.tick(6100);
+    expect(agent.hold?.reason).toBe('stalled');
+    agent.resume();
+    agent.consoleLine(`0.00, Tick: ${Math.round((edge - 1.9) * 64)}. playcast: Play delta Fragment 13`, 6200);
+    agent.tick(6200);
+    expect(agent.hold).toBeNull();
+    agent.tick(17_000); // no playback tick for 10 s
+    expect(agent.hold?.reason).toBe('stalled');
+    expect(agent.hold?.note).toMatch(/stopped printing/);
+    agent.setLead(2, 17_000);
+    agent.resume(); // the operator says the picture moves again
+    expect(agent.hold?.reason).not.toBe('stalled');
+
+    agent.consoleLine("Unknown command 'spec_player'", 17_100);
+    agent.tick(17_100);
+    expect(agent.hold?.reason).toBe('link');
+  });
+});
+
+describe('observer netcon link (local fake console)', () => {
+  const servers: net.Server[] = [];
+  const links: NetconLink[] = [];
+  afterEach(() => { for (const l of links.splice(0)) l.stop(); for (const s of servers.splice(0)) s.close(); });
+
+  /** A fake console on a free local port. `answer` decides whether `echo` is answered. */
+  async function fakeConsole(answer: (n: number) => boolean) {
+    const got: string[] = []; let echoes = 0;
+    const server = net.createServer((sock) => {
+      let buf = '';
+      sock.write('Deadlock console (fake)\n');
+      sock.on('data', (c) => {
+        buf += c.toString();
+        let nl: number;
+        while ((nl = buf.indexOf('\n')) >= 0) {
+          const line = buf.slice(0, nl); buf = buf.slice(nl + 1);
+          sock.write(`] ${line}\n`); // consoles may echo what was typed
+          const m = /^echo (.*)$/.exec(line);
+          if (m) { if (answer(echoes++)) sock.write(`${m[1]}\n`); } else got.push(line);
+        }
+      });
+    });
+    servers.push(server);
+    await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+    return { port: (server.address() as net.AddressInfo).port, got };
+  }
+
+  function connect(port: number, o: { heartbeatMs?: number; answerMs?: number } = {}) {
+    const states: Array<[NetconState, string]> = []; const lines: string[] = [];
+    const link = new NetconLink({ host: '127.0.0.1', port, reconnectMs: 50, ...o, onLine: (l) => lines.push(l), onState: (s, n) => states.push([s, n]) });
+    links.push(link); link.start();
+    const until = (p: () => boolean, ms = 2000) => new Promise<void>((resolve, reject) => {
+      const t0 = Date.now();
+      const i = setInterval(() => { if (p()) { clearInterval(i); resolve(); } else if (Date.now() - t0 > ms) { clearInterval(i); reject(new Error(`timed out; states ${JSON.stringify(states)}`)); } }, 10);
+    });
+    return { link, states, lines, until };
+  }
+
+  it('refuses a console on another machine unless allowed', () => {
+    expect(() => new NetconLink({ host: '10.0.0.5', port: 2121 })).toThrow(/no password/);
+    expect(() => new NetconLink({ host: '10.0.0.5', port: 2121, allowRemote: true })).not.toThrow();
+  });
+
+  it('verifies the console with an echo check before sending anything', async () => {
+    const fake = await fakeConsole(() => true);
+    const c = connect(fake.port);
+    expect(c.link.send('spec_player 1')).toBe(false);
+    await c.until(() => c.link.verified);
+    expect(c.link.send('spec_player 3')).toBe(true);
+    await c.until(() => fake.got.includes('spec_player 3'));
+    expect(fake.got).toEqual(['spec_player 3']);
+    await c.until(() => c.lines.includes('] spec_player 3'));
+    expect(c.lines.some((l) => l.includes('dbd-observer-'))).toBe(false); // its own checks stay out of the log
+    expect(c.lines[0]).toBe('Deadlock console (fake)');
+  });
+
+  it('holds commands when the console never answers', async () => {
+    const fake = await fakeConsole(() => false);
+    const c = connect(fake.port, { answerMs: 100 });
+    await c.until(() => c.states.some(([, n]) => n.includes("didn't answer")));
+    expect(c.link.verified).toBe(false);
+    expect(c.link.send('spec_player 3')).toBe(false);
+    expect(fake.got).toEqual([]);
+  });
+
+  it('drops back to unverified when the console stops answering', async () => {
+    const fake = await fakeConsole((n) => n === 0);
+    const c = connect(fake.port, { heartbeatMs: 150, answerMs: 100 });
+    await c.until(() => c.link.verified);
+    await c.until(() => !c.link.verified);
+    expect(c.link.state).toBe('unverified');
+  });
+});

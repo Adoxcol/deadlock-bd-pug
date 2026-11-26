@@ -55,12 +55,13 @@ export function explainEngagement(e: ScoredEngagement, t: number): string {
   return `${sides}${e.imminent ? ' forming' : ''} fight #${e.id} (${Math.round(t - e.startedAt)} s) · score ${e.total.toFixed(2)}${top ? ` (${top})` : ''} · ${focus}${e.gank ? ' · gank' : ''}`;
 }
 
-export function formatReplay(r: ReplayResult, file: string, opts: { log?: 'switches' | 'none'; maxLog?: number } = {}): string {
+export function formatReplay(r: ReplayResult, file: string, opts: { log?: 'switches' | 'none'; maxLog?: number; heading?: [title: string, note: string] } = {}): string {
   const out: string[] = [];
   const roster = new Map(r.roster.map((x) => [x.controller, x]));
   const slotOf = (c: number) => roster.get(c)?.slot ?? null;
-  out.push(`SHADOW REPLAY — ${file}`);
-  out.push('The director ran on recorded telemetry. No camera commands were sent; "would send" is what shadow mode planned.');
+  const [title, note] = opts.heading ?? ['SHADOW REPLAY', 'The director ran on recorded telemetry. No camera commands were sent; "would send" is what shadow mode planned.'];
+  out.push(`${title} — ${file}`);
+  out.push(note);
   out.push(r.profile.untuned
     ? `Profile: ${r.profile.name}. Its radii, weights and thresholds are UNTUNED PLACEHOLDERS: read the numbers below as a test of the engine, not of the camera.`
     : `Profile: ${r.profile.name}.`);

@@ -23,6 +23,12 @@ export interface RecordOptions {
   signal?: AbortSignal;
   fetchImpl?: typeof fetch;
   log?: (line: string) => void;
+  /** Recording metadata `tool` (default `observer record`). */
+  tool?: string;
+  /** Every event as it is recorded, parsed, with its receipt time. The spectator agent feeds its director from here. */
+  onEvent?: (name: string, data: Record<string, unknown>, receiptMs: number) => void;
+  /** The broadcast URL, once known. */
+  onBroadcastUrl?: (url: string) => void;
 }
 
 /** live-events only accepts broadcast URLs on these hosts (mirrors its validate_broadcast_url). */
@@ -71,7 +77,7 @@ export async function runRecord(o: RecordOptions): Promise<RecordResult> {
     else log(`  ${lookup.status}: no broadcast URL. Response: ${lookup.body || '(empty)'}\n  Falling back to live-events' own lookup for this match id.`);
   }
   if (broadcastUrl && !isBroadcastHost(broadcastUrl)) throw new Error(`live-events only accepts *.steamcontent.com or *.valve.net broadcast URLs, got ${broadcastUrl}`);
-  if (broadcastUrl) log(`\nObserver client: run this in the Deadlock console to watch the same broadcast:\n  playcast "${broadcastUrl}"\n`);
+  if (broadcastUrl) { log(`\nObserver client: run this in the Deadlock console to watch the same broadcast:\n  playcast "${broadcastUrl}"\n`); o.onBroadcastUrl?.(broadcastUrl); }
 
   const qs = new URLSearchParams();
   if (o.entities) qs.set('subscribed_entities', o.entities);
@@ -81,7 +87,7 @@ export async function runRecord(o: RecordOptions): Promise<RecordResult> {
   else throw new Error('Give --match <deadlock match id> or --broadcast-url <url>');
 
   const rec = new LiveRecorder(o.outDir, o.label ?? (o.matchId ? `match-${o.matchId}` : 'broadcast'), {
-    tool: 'observer record', matchId: o.matchId ?? null, broadcastUrl, streamUrl, entities: o.entities ?? null,
+    tool: o.tool ?? 'observer record', matchId: o.matchId ?? null, broadcastUrl, streamUrl, entities: o.entities ?? null,
     liveUrlLookup: lookup ? { status: lookup.status, keys: lookup.keys, found: lookup.url !== null, body: lookup.url ? undefined : lookup.body } : null,
   });
   log(`Recording to ${rec.path}\nStop with Ctrl+C; the file stays readable.`);
@@ -132,6 +138,7 @@ export async function runRecord(o: RecordOptions): Promise<RecordResult> {
         else if (ev === 'error') log(`live-events sent an error event: ${data.slice(0, 300)}`);
         else if (ev === 'end') { ended = true; ac.abort(); }
         else if (parseEntityEventName(ev)?.type === 'player_controller' && typeof d.entity_index === 'number') players.add(d.entity_index);
+        if (o.onEvent) { try { o.onEvent(ev, d, lastEventAt); } catch (e) { log(`event handler failed: ${(e as Error).message}`); } }
       });
       if (!ended) throw new Error('stream closed before the end event');
     } catch (e) {

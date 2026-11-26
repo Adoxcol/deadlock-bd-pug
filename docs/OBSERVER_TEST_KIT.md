@@ -160,7 +160,9 @@ whether the observer was a lobby spectator, playcast, or both; the observer PC's
 
 The same recording also drives the director in shadow mode: `npm run observer -- replay recordings/<recording>.ndjson.gz` (see
 [OBSERVER.md](OBSERVER.md)). Its default profile is untuned, so its numbers only become meaningful once real recordings have been used
-to tune it.
+to tune it. To let the director drive the observer client's camera, double-click `observer.cmd` at the repo root (or run
+`npm run observer -- start`); it also checks G3 for you, and can follow the matches the client spectates by reading the game's
+`-condebug` log ([OBSERVER.md](OBSERVER.md) §7).
 
 ---
 
