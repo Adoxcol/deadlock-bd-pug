@@ -5,16 +5,19 @@ import { parseArgs } from 'node:util';
 import { readRecording, type ReadStats } from '../live/recording.js';
 import { analyzeLines, formatAnalysis, parseAnchor, parseProbeLog, type Anchor } from './analyze.js';
 import { runProbe } from './probe.js';
+import { DEFAULT_PROFILE, loadProfile } from './profiles.js';
 import { runRecord } from './record.js';
+import { formatReplay, replayRecording } from './replay.js';
 
 /**
- * Smart Observer Phase 0 test kit. Run from the repo root:
+ * Smart Observer tools. Run from the repo root:
  *   npm run observer -- record  --match <deadlock match id>
  *   npm run observer -- probe   --port 2121
  *   npm run observer -- analyze recordings/<file>.ndjson.gz --probe recordings/<probe>.ndjson
- * See docs/OBSERVER_TEST_KIT.md.
+ *   npm run observer -- replay  recordings/<file>.ndjson.gz
+ * See docs/OBSERVER_TEST_KIT.md and docs/OBSERVER.md.
  */
-const HELP = `Smart Observer test kit (Phase 0). See docs/OBSERVER_TEST_KIT.md.
+const HELP = `Smart Observer tools. See docs/OBSERVER_TEST_KIT.md (Phase 0) and docs/OBSERVER.md (director).
 
   record  --match <id> | --broadcast-url <url>
           [--live-events <url>] [--api <url>] [--out <dir>] [--label <name>]
@@ -30,7 +33,12 @@ const HELP = `Smart Observer test kit (Phase 0). See docs/OBSERVER_TEST_KIT.md.
   analyze <recording.ndjson.gz> [--probe <probe.ndjson>] [--anchor name@<ISO time>=<mm:ss>]...
           [--window <sec>] [--json] [--out <file>]
       Prints the gate evidence: events, naming, timing, players and slots, kills, objectives,
-      combat log, and the lead of telemetry over the observer picture.`;
+      combat log, and the lead of telemetry over the observer picture.
+
+  replay  <recording.ndjson.gz> [--profile <profile.json>] [--no-log] [--max-log <n>] [--json] [--out <file>]
+      Shadow mode on a recording: runs the director on the recorded telemetry and prints its
+      decisions (who it would show and why) and metrics (kill coverage, switches/min, hold time).
+      Sends no camera commands. The default profile's numbers are untuned placeholders.`;
 
 const base = process.env.INIT_CWD ?? process.cwd();
 const userPath = (p: string) => resolve(base, p);
@@ -109,6 +117,27 @@ async function analyze(args: string[]) {
   else console.log(text);
 }
 
+async function replay(args: string[]) {
+  const { values, positionals } = parseArgs({ args, allowPositionals: true, options: {
+    profile: { type: 'string' }, 'no-log': { type: 'boolean' }, 'max-log': { type: 'string' }, json: { type: 'boolean' }, out: { type: 'string' },
+  } });
+  const file = positionals[0];
+  if (!file) throw new Error('Usage: replay <recording.ndjson.gz> [--profile <profile.json>]');
+  const profile = values.profile ? loadProfile(userPath(values.profile)) : DEFAULT_PROFILE;
+  const stats: ReadStats = { lines: 0, malformed: 0, truncated: false };
+  const result = await replayRecording(readRecording(userPath(file), stats), profile);
+  const fileNote = `File: ${stats.lines} lines, ${stats.malformed} malformed${stats.truncated ? ', TRUNCATED (data up to the last flush is included)' : ''}.`;
+  const maxLog = values['max-log'] ? Number(values['max-log']) : undefined;
+  const text = values.json
+    ? JSON.stringify({ file: stats, ...result }, null, 2)
+    : `${formatReplay(result, file, { log: values['no-log'] ? 'none' : 'switches', maxLog })}
+
+${fileNote}
+`;
+  if (values.out) { writeFileSync(userPath(values.out), text); console.log(`Wrote ${userPath(values.out)}`); }
+  else console.log(text);
+}
+
 async function main() {
   loadDotEnv();
   const [cmd, ...rest] = process.argv.slice(2);
@@ -116,6 +145,7 @@ async function main() {
     case 'record': return record(rest);
     case 'probe': return probe(rest);
     case 'analyze': return analyze(rest);
+    case 'replay': return replay(rest);
     case undefined: case 'help': case '--help': case '-h': console.log(HELP); return;
     default: console.error(`Unknown command "${cmd}".\n\n${HELP}`); process.exitCode = 1;
   }

@@ -23,6 +23,8 @@ const lastUpdate = ref<number | null>(null);
 const error = ref<string | null>(null);
 const tab = ref<'scoreboard' | 'timeline' | 'draft'>('scoreboard');
 const modView = ref(session.can('MODERATOR'));
+/** Why the server refused this moderator the moderator view (for example, they are playing in this match). */
+const modNote = ref<string | null>(null);
 const now = ref(Date.now());
 
 const st = computed(() => live.value?.state);
@@ -60,6 +62,7 @@ async function load() {
   try {
     match.value = await api(`/matches/${props.matchId}`);
     const l = await api<any>(`/matches/${props.matchId}/live`);
+    if (l.moderatorNote) refuseModView(l.moderatorNote);
     if (l.state) { live.value = l; lastUpdate.value = Date.now(); }
   } catch (e) { error.value = (e as Error).message; }
 }
@@ -69,7 +72,13 @@ function subscribe() {
   unsub();
   unsub = realtime.subscribe(`match:${props.matchId}${modView.value ? ':mod' : ''}`, (m) => {
     if (m.type === 'live.state' && m.payload.state) { live.value = m.payload; lastUpdate.value = Date.now(); if (m.payload.state.completed) load(); }
+    else if (m.type === 'error' && m.topic.endsWith(':mod')) { refuseModView(String(m.payload)); subscribe(); }
   });
+}
+/** The server decides who gets the moderator view; when it says no, show what everyone else sees and say why. */
+function refuseModView(note: string) {
+  modNote.value = note;
+  if (modView.value) { modView.value = false; live.value = null; }
 }
 onMounted(async () => { await Promise.all([heroes.load().catch(() => {}), load()]); subscribe(); tick = window.setInterval(() => (now.value = Date.now()), 1000); });
 onUnmounted(() => { unsub(); clearInterval(tick); });
@@ -86,7 +95,7 @@ function toggleView() { modView.value = !modView.value; live.value = null; subsc
           <div class="flex items-center gap-2 flex-wrap mt-1"><h1 class="text-2xl sm:text-4xl leading-none break-words min-w-0">{{ teamName(2) }} vs {{ teamName(3) }}</h1><StatusBadge :status="status" /><SimBadge v-if="match.isSimulated" /></div>
         </div>
         <div class="w-full sm:w-auto sm:ml-auto flex items-center gap-2">
-          <button v-if="session.can('MODERATOR')" class="btn-ghost !h-9 flex-1 min-w-0 sm:flex-none !px-2 sm:!px-4 !text-xs sm:!text-sm whitespace-nowrap" @click="toggleView"><ShieldCheck class="w-4 h-4" />{{ modView ? 'Moderator view' : 'Public view' }}</button>
+          <button v-if="session.can('MODERATOR') && !modNote" class="btn-ghost !h-9 flex-1 min-w-0 sm:flex-none !px-2 sm:!px-4 !text-xs sm:!text-sm whitespace-nowrap" @click="toggleView"><ShieldCheck class="w-4 h-4" />{{ modView ? 'Moderator view' : 'Public view' }}</button>
           <RouterLink v-if="status === 'completed' || session.can('MODERATOR')" :to="`/matches/${matchId}`" class="btn-primary !h-9 flex-1 min-w-0 sm:flex-none !px-2 sm:!px-5 !text-xs sm:!text-sm whitespace-nowrap">{{ status === 'completed' ? 'Results' : 'Submit result' }}</RouterLink>
         </div>
       </div>
@@ -116,10 +125,11 @@ function toggleView() { modView.value = !modView.value; live.value = null; subsc
       </section>
 
       <div class="flex flex-wrap items-center gap-x-6 gap-y-1 font-mono text-[11px] uppercase tracking-wider text-muted">
-        <span :class="['flex items-center gap-1.5', stale && status !== 'completed' && 'text-warn']"><Clock class="w-3.5 h-3.5" />Updated {{ lastUpdate ? `${Math.round((now - lastUpdate) / 1000)}s ago` : 'never' }}</span>
+        <span :class="['flex items-center gap-1.5', stale && status !== 'completed' && 'text-warn']"><Clock class="w-3.5 h-3.5" />Updated {{ lastUpdate ? `${Math.max(0, Math.round((now - lastUpdate) / 1000))}s ago` : 'never' }}</span>
         <span>Spectator delay: {{ live?.publicDelaySec ? `${live.publicDelaySec}s (public)` : modView ? 'none (moderator)' : 'unknown' }}</span>
         <span v-if="match.trackingNote" class="normal-case tracking-normal font-sans text-xs">{{ match.trackingNote }}</span>
       </div>
+      <div v-if="modNote" class="card border-warn/40 px-4 py-2 text-sm flex items-start gap-2" role="status"><ShieldCheck class="w-4 h-4 shrink-0 mt-0.5 text-warn" /><span>{{ modNote }}</span></div>
       <div v-if="stale && status !== 'completed'" class="card border-warn/40 px-4 py-2 text-sm text-warn flex items-center gap-2" role="status"><AlertTriangle class="w-4 h-4" />Data may be stale — no update received in over 15 seconds.</div>
 
       <section v-if="latest.length" class="card-ornate p-4" aria-label="Latest moments">

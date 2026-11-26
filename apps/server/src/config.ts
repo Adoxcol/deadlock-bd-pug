@@ -21,6 +21,10 @@ const schema = z.object({
   LIVE_EVENTS_URL: z.string().url().optional(),
   /** Observer test kit: when set, raw live-events for every tracked match are also saved here as gzipped NDJSON. Contains Steam IDs and names. */
   LIVE_RECORD_DIR: z.string().min(1).optional().catch(undefined),
+  /** Smart Observer: run the camera director in shadow mode on every live match. Staff-only decisions; it sends no camera commands. */
+  OBSERVER_SHADOW: bool,
+  /** Director profile JSON (any subset of DEFAULT_PROFILE in observer/profiles.ts). Unset: the untuned default profile. */
+  OBSERVER_PROFILE: z.string().min(1).optional().catch(undefined),
   /** deadlock-api ServerRegion (snake_case), e.g. singapore, hong_kong, japan, eu_london. */
   DEADLOCK_LOBBY_REGION: z.string().regex(/^[a-z_]+$/).default('singapore'),
   PUBLIC_LIVE_DELAY_SEC: z.coerce.number().default(120),

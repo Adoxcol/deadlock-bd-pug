@@ -3,16 +3,25 @@ import { LiveRecorder } from './recording.js';
 import { readSse } from './sse.js';
 import type { Hub } from '../realtime/hub.js';
 
+/** Receives every raw upstream event of every tracked match, before normalisation (the Smart Observer director). */
+export interface LiveListener {
+  start(matchId: string, info: { simulated: boolean }): void;
+  event(matchId: string, name: string, data: Record<string, unknown>, receiptMs: number): void;
+  stop(matchId: string, info: { completed: boolean }): void;
+}
+
 export interface LiveManagerOptions {
   /** When set, every raw upstream event is also written to `<dir>/match-<deadlockMatchId>-<stamp>.ndjson.gz` (observer test kit). */
   recordDir?: string;
+  /** A listener's failure is logged and never affects live tracking. */
+  listener?: LiveListener;
 }
 
 export interface LiveView { state: LiveMatchState | null; map: MapDot[]; stale: boolean; publicDelaySec: number }
 
 /**
  * One upstream subscription per match regardless of viewer count. Publishes:
- *  - `match:<id>:mod` full state immediately, including the overhead map
+ *  - `match:<id>:mod` full state immediately, including the overhead map (staff not playing in the match; app.ts checks)
  *  - `match:<id>`    redacted scoreboard plus a map of x/y only, both delayed by publicDelaySec
  */
 export class LiveManager {
@@ -35,6 +44,7 @@ export class LiveManager {
     if (!this.liveEventsUrl || this.aborts.has(internalId)) return !!this.liveEventsUrl;
     const ac = new AbortController(); this.aborts.set(internalId, ac);
     this.states.set(internalId, emptyState(internalId));
+    this.notify((l) => l.start(internalId, { simulated: false }));
     const url = `${this.liveEventsUrl}/v1/matches/${deadlockMatchId}/live/demo/events`;
     if (this.opts.recordDir) {
       try {
@@ -71,6 +81,7 @@ export class LiveManager {
     const s = this.states.get(id); if (!s) return;
     let data: Record<string, unknown>;
     try { data = typeof raw === 'string' ? (JSON.parse(raw) as Record<string, unknown>) : raw; } catch { return; }
+    this.notify((l) => l.event(id, event, data, Date.now()));
     if (!applyLiveEvent(s, event, data)) return;
     const h = this.history.get(id) ?? []; h.push({ at: Date.now(), state: structuredClone(s) });
     while (h.length > 2 && h[1]!.at < Date.now() - (this.publicDelaySec + 10) * 1000) h.shift();
@@ -81,10 +92,11 @@ export class LiveManager {
   }
 
   /** Simulation: create state without upstream. */
-  startSimulated(id: string) { this.states.set(id, emptyState(id, true)); }
+  startSimulated(id: string) { this.states.set(id, emptyState(id, true)); this.notify((l) => l.start(id, { simulated: true })); }
 
   stop(id: string) {
     this.aborts.get(id)?.abort(); this.aborts.delete(id);
+    if (this.states.has(id)) this.notify((l) => l.stop(id, { completed: this.states.get(id)!.completed }));
     const rec = this.recorders.get(id);
     if (rec) { this.recorders.delete(id); void rec.close({ completed: this.states.get(id)?.completed ?? false }); }
   }
@@ -100,6 +112,11 @@ export class LiveManager {
       stale: isStale(s),
       publicDelaySec: moderator ? 0 : this.publicDelaySec,
     };
+  }
+
+  private notify(f: (l: LiveListener) => void) {
+    if (!this.opts.listener) return;
+    try { f(this.opts.listener); } catch (e) { console.warn(`[live] listener failed: ${(e as Error).message}`); }
   }
 
   private snapshot(id: string, cutoff: number): LiveMatchState | null {

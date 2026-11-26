@@ -1,0 +1,271 @@
+import { parseEntityEventName } from '../live/normalize.js';
+import { OBJECTIVE_TYPES } from './analyze.js';
+
+/**
+ * Smart Observer world model. Takes raw live-events payloads (the objects `LiveManager` receives and the
+ * recorder saves, unchanged) and keeps per-hero and per-objective state plus the derived signals the
+ * director needs: velocity, health ratio, alive flag and decaying damage windows.
+ *
+ * Time is game time in seconds from the `game_time` envelope field. When an event has only a tick, it is
+ * converted with the last seen tick/game-time offset at 64 ticks per second (the tick interval upstream reads
+ * from `CSVCMsg_ServerInfo`). A value the stream didn't provide stays null; nothing is filled in.
+ */
+
+export const TICKS_PER_SECOND = 64;
+/** Deadlock's two playing teams (2 = Amber, 3 = Sapphire, as in the simulator and match data). */
+export const PLAYING_TEAMS = [2, 3] as const;
+
+export interface WorldConfig {
+  /** Time constant of the velocity EMA, in game seconds. */
+  velocityTauSec: number;
+  /** Half-life of the damage windows, in game seconds. */
+  damageHalfLifeSec: number;
+  /** A position jump faster than this (units/s) is a teleport or respawn and resets the velocity. */
+  teleportSpeed: number;
+  /** After a death, positive health is only treated as a respawn this many game seconds later. */
+  respawnGuardSec: number;
+  /** Live use: telemetry older than this (wall seconds) makes the frame stale. */
+  staleSec: number;
+}
+
+export interface KillEvent {
+  time: number; tick: number;
+  /** Controller indices, null when the entity isn't a known hero. */
+  victim: number | null; attacker: number | null; assisters: number[];
+  firstBlood: boolean;
+}
+
+interface HeroState {
+  controller: number; pawn: number | null; slot: number | null; name: string | null; team: number | null; heroId: number | null;
+  position: [number, number, number] | null; positionAt: number | null;
+  velocity: [number, number, number];
+  health: number | null; maxHealth: number | null;
+  alive: boolean; diedAt: number | null; killedBy: number | null;
+  netWorth: number | null; heroDamageTotal: number | null;
+  damageTaken: number; damageDealt: number; decayAt: number;
+}
+
+interface ObjectiveState {
+  key: string; type: string; entity: number; team: number | null; lane: number | null;
+  position: [number, number, number] | null; health: number | null; maxHealth: number | null; alive: boolean;
+  damage: number; decayAt: number;
+}
+
+export interface HeroFrame {
+  controller: number; slot: number | null; name: string | null; team: number; heroId: number | null;
+  alive: boolean; diedAt: number | null; killedBy: number | null;
+  /** Null until the hero's pawn has reported a position. */
+  position: [number, number, number] | null;
+  velocity: [number, number, number];
+  health: number | null; maxHealth: number | null;
+  /** health / maxHealth, null when either is unknown. */
+  hpRatio: number | null;
+  /** Health lost over the damage window (decayed), from the pawn's health. */
+  damageTaken: number;
+  /** Hero damage dealt over the damage window (decayed), from the controller's cumulative `hero_damage`. */
+  damageDealt: number;
+  netWorth: number | null;
+}
+
+export interface ObjectiveFrame {
+  key: string; type: string; team: number | null; lane: number | null;
+  position: [number, number, number] | null; health: number | null; maxHealth: number | null; alive: boolean;
+  /** Health lost over the damage window (decayed). */
+  damage: number;
+}
+
+export interface WorldFrame {
+  time: number; tick: number; paused: boolean;
+  /** Heroes on the two playing teams, sorted by controller index. */
+  heroes: HeroFrame[];
+  objectives: ObjectiveFrame[];
+  /** Kills since the previous frame. */
+  kills: KillEvent[];
+  /** No telemetry for longer than `staleSec` (wall clock) before this frame. */
+  stale: boolean;
+}
+
+const num = (v: unknown): number | null => (typeof v === 'number' && Number.isFinite(v) ? v : null);
+const vec3 = (v: unknown): [number, number, number] | null =>
+  (Array.isArray(v) && v.length >= 3 && v.slice(0, 3).every((x) => typeof x === 'number' && Number.isFinite(x)) ? [v[0], v[1], v[2]] as [number, number, number] : null);
+
+export class WorldModel {
+  /** Game seconds of the newest event, null before any timed event. */
+  time: number | null = null;
+  tick = -1;
+  paused = false;
+  /** Wall time (ms) the newest event was received. */
+  lastReceiptMs: number | null = null;
+  private timeOffset: number | null = null;
+  private heroes = new Map<number, HeroState>();
+  private pawnToCtrl = new Map<number, number>();
+  private objectives = new Map<string, ObjectiveState>();
+  private pendingKills: KillEvent[] = [];
+  private seenKills = new Set<string>();
+
+  constructor(private cfg: WorldConfig) {}
+
+  /** Applies one live-events payload. `receiptMs` is the wall time it arrived (recording `t`, or Date.now() live). */
+  apply(name: string, data: Record<string, unknown>, receiptMs?: number): void {
+    if (receiptMs !== undefined) this.lastReceiptMs = receiptMs;
+    const tick = num(data.tick); const gt = num(data.game_time);
+    if (tick !== null && gt !== null) this.timeOffset = gt - tick / TICKS_PER_SECOND;
+    const t = gt ?? (tick !== null ? tick / TICKS_PER_SECOND + (this.timeOffset ?? 0) : null);
+    if (tick !== null && tick > this.tick) this.tick = tick;
+    if (t !== null && (this.time === null || t > this.time)) this.time = t;
+    const now = this.time ?? 0;
+
+    if (name === 'hero_killed') { this.kill(data, now); return; }
+    const ent = parseEntityEventName(name);
+    if (!ent) return;
+    const idx = num(data.entity_index);
+    if (ent.type === 'game_rules_proxy' && typeof data.game_paused === 'boolean') { this.paused = data.game_paused; return; }
+    if (idx === null) return;
+    if (ent.type === 'player_controller') this.controller(idx, data, now);
+    else if (ent.type === 'player_pawn') this.pawn(idx, data, ent.delta, now);
+    else if (OBJECTIVE_TYPES.has(ent.type)) this.objective(ent.type, idx, data, ent.delta, now);
+  }
+
+  private hero(ctrl: number): HeroState {
+    let h = this.heroes.get(ctrl);
+    if (!h) {
+      h = { controller: ctrl, pawn: null, slot: null, name: null, team: null, heroId: null, position: null, positionAt: null, velocity: [0, 0, 0], health: null, maxHealth: null, alive: true, diedAt: null, killedBy: null, netWorth: null, heroDamageTotal: null, damageTaken: 0, damageDealt: 0, decayAt: this.time ?? 0 };
+      this.heroes.set(ctrl, h);
+    }
+    return h;
+  }
+
+  private decayHero(h: HeroState, t: number) {
+    if (t <= h.decayAt) return;
+    const f = 0.5 ** ((t - h.decayAt) / this.cfg.damageHalfLifeSec);
+    h.damageTaken *= f; h.damageDealt *= f; h.decayAt = t;
+  }
+
+  private controller(idx: number, d: Record<string, unknown>, t: number) {
+    const h = this.hero(idx);
+    // While a hero is dead, the controller's pawn points at an observer pawn: only use it until the hero pawn reports in.
+    const pawn = num(d.pawn);
+    if (h.pawn === null && pawn !== null) { h.pawn = pawn; if (!this.pawnToCtrl.has(pawn)) this.pawnToCtrl.set(pawn, idx); }
+    h.slot = num(d.player_slot) ?? h.slot;
+    if (typeof d.steam_name === 'string') h.name = d.steam_name;
+    h.team = num(d.team) ?? h.team; h.heroId = num(d.hero_id) ?? h.heroId;
+    h.netWorth = num(d.net_worth) ?? h.netWorth;
+    const dmg = num(d.hero_damage);
+    if (dmg !== null) {
+      this.decayHero(h, t);
+      if (h.heroDamageTotal !== null && dmg > h.heroDamageTotal) h.damageDealt += dmg - h.heroDamageTotal;
+      h.heroDamageTotal = dmg;
+    }
+  }
+
+  private ctrlForPawn(pawn: number): number | null {
+    const c = this.pawnToCtrl.get(pawn);
+    if (c !== undefined) return c;
+    for (const h of this.heroes.values()) if (h.pawn === pawn) return h.controller;
+    return null;
+  }
+
+  private pawn(idx: number, d: Record<string, unknown>, delta: string, t: number) {
+    const ctrlField = num(d.controller);
+    if (ctrlField !== null) this.pawnToCtrl.set(idx, ctrlField);
+    const ctrl = ctrlField ?? this.ctrlForPawn(idx);
+    if (ctrl === null) return;
+    const h = this.hero(ctrl);
+    if (ctrlField !== null) h.pawn = idx;
+    h.team = num(d.team) ?? h.team; h.heroId = num(d.hero_id) ?? h.heroId;
+    h.maxHealth = num(d.max_health) ?? h.maxHealth;
+    if (delta === 'deleted') { h.position = null; h.positionAt = null; h.velocity = [0, 0, 0]; return; }
+
+    const hp = num(d.health);
+    if (hp !== null) {
+      this.decayHero(h, t);
+      if (h.health !== null && hp < h.health) h.damageTaken += h.health - hp;
+      h.health = hp;
+      if (hp <= 0) { if (h.alive) { h.alive = false; h.diedAt = t; } }
+      else if (!h.alive && (h.diedAt === null || t - h.diedAt >= this.cfg.respawnGuardSec)) {
+        h.alive = true; h.diedAt = null; h.killedBy = null; h.velocity = [0, 0, 0]; h.positionAt = null;
+      }
+    }
+
+    const pos = vec3(d.position);
+    if (pos) {
+      if (h.position && h.positionAt !== null && t > h.positionAt) {
+        const dt = t - h.positionAt;
+        const inst: [number, number, number] = [(pos[0] - h.position[0]) / dt, (pos[1] - h.position[1]) / dt, (pos[2] - h.position[2]) / dt];
+        if (Math.hypot(...inst) > this.cfg.teleportSpeed) h.velocity = [0, 0, 0];
+        else {
+          const a = 1 - Math.exp(-dt / this.cfg.velocityTauSec);
+          h.velocity = [h.velocity[0] + a * (inst[0] - h.velocity[0]), h.velocity[1] + a * (inst[1] - h.velocity[1]), h.velocity[2] + a * (inst[2] - h.velocity[2])];
+        }
+      }
+      if (!h.position || h.positionAt === null || t > h.positionAt) h.positionAt = t;
+      h.position = pos;
+    }
+  }
+
+  private objective(type: string, idx: number, d: Record<string, unknown>, delta: string, t: number) {
+    const key = `${type}:${idx}`;
+    let o = this.objectives.get(key);
+    if (!o) { o = { key, type, entity: idx, team: null, lane: null, position: null, health: null, maxHealth: null, alive: true, damage: 0, decayAt: t }; this.objectives.set(key, o); }
+    o.team = num(d.team) ?? o.team; o.lane = num(d.lane) ?? o.lane; o.maxHealth = num(d.max_health) ?? o.maxHealth;
+    o.position = vec3(d.position) ?? o.position;
+    if (t > o.decayAt) { o.damage *= 0.5 ** ((t - o.decayAt) / this.cfg.damageHalfLifeSec); o.decayAt = t; }
+    const hp = num(d.health);
+    if (hp !== null) {
+      if (o.health !== null && hp < o.health) o.damage += o.health - hp;
+      o.health = hp;
+      if (hp <= 0) o.alive = false;
+    }
+    if (delta === 'deleted') o.alive = false;
+  }
+
+  private kill(d: Record<string, unknown>, t: number) {
+    const resolve = (raw: number | null): number | null => {
+      if (raw === null || raw < 0) return null;
+      return this.ctrlForPawn(raw) ?? (this.heroes.has(raw) ? raw : null);
+    };
+    const victim = resolve(num(d.entindex_victim) ?? num(d.victim));
+    const attacker = resolve(num(d.entindex_attacker) ?? num(d.attacker));
+    const assisters = (Array.isArray(d.entindex_assisters) ? d.entindex_assisters : [])
+      .map((x) => resolve(num(x))).filter((x): x is number => x !== null && x !== attacker);
+    const tick = num(d.tick) ?? this.tick;
+    const key = `${tick}:${String(victim)}:${String(attacker)}`;
+    if (this.seenKills.has(key)) return;
+    this.seenKills.add(key);
+    if (victim !== null) {
+      const h = this.hero(victim);
+      if (h.alive) { h.alive = false; h.diedAt = t; }
+      h.killedBy = attacker;
+    }
+    this.pendingKills.push({ time: t, tick, victim, attacker, assisters: [...new Set(assisters)].sort((a, b) => a - b), firstBlood: d.first_blood === true });
+  }
+
+  /**
+   * Snapshot at the newest game time. Drains the kills seen since the previous frame. `nowMs` is the wall
+   * clock for the staleness check (live: Date.now(); replay: the receipt time of the next event).
+   */
+  frame(nowMs?: number): WorldFrame | null {
+    if (this.time === null) return null;
+    const t = this.time;
+    const heroes: HeroFrame[] = [];
+    for (const h of [...this.heroes.values()].sort((a, b) => a.controller - b.controller)) {
+      if (h.team === null || !(PLAYING_TEAMS as readonly number[]).includes(h.team)) continue;
+      this.decayHero(h, t);
+      heroes.push({
+        controller: h.controller, slot: h.slot, name: h.name, team: h.team, heroId: h.heroId,
+        alive: h.alive, diedAt: h.diedAt, killedBy: h.killedBy,
+        position: h.position, velocity: h.velocity, health: h.health, maxHealth: h.maxHealth,
+        hpRatio: h.health !== null && h.maxHealth !== null && h.maxHealth > 0 ? Math.max(0, Math.min(1, h.health / h.maxHealth)) : null,
+        damageTaken: h.damageTaken, damageDealt: h.damageDealt, netWorth: h.netWorth,
+      });
+    }
+    const objectives: ObjectiveFrame[] = [];
+    for (const o of [...this.objectives.values()].sort((a, b) => a.key.localeCompare(b.key))) {
+      if (t > o.decayAt) { o.damage *= 0.5 ** ((t - o.decayAt) / this.cfg.damageHalfLifeSec); o.decayAt = t; }
+      objectives.push({ key: o.key, type: o.type, team: o.team, lane: o.lane, position: o.position, health: o.health, maxHealth: o.maxHealth, alive: o.alive, damage: o.damage });
+    }
+    const kills = this.pendingKills; this.pendingKills = [];
+    const stale = nowMs !== undefined && (this.lastReceiptMs === null || nowMs - this.lastReceiptMs > this.cfg.staleSec * 1000);
+    return { time: t, tick: this.tick, paused: this.paused, heroes, objectives, kills, stale };
+  }
+}

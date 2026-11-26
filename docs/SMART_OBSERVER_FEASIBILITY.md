@@ -68,7 +68,8 @@ The live pipeline is already the right backbone. The director should hang off it
   the upstream `subscribed_entities` filter.
 - Pawns are joined to players by `hero_id` first. Upstream exposes the pawn's `controller` index, which is more reliable.
 - The `isMod` gate shows the full view to any moderator, but in PUGs moderators often play. For a tournament, the observer view
-  must be denied to anyone on either roster.
+  must be denied to anyone on either roster. (Done: the observer and the moderator live view both use the roster rule in
+  `observer/access.ts`.)
 - Live state lives in memory, so a restart loses the director's history. That's already documented, and acceptable if the recorder writes to disk.
 
 ---
@@ -372,10 +373,12 @@ WebSocket, `observer:<id>` topic), `auth/rbac.ts` (roster-excluded observer acce
 `apps/web/src/main.ts` (route), `docs/API_FEASIBILITY.md` (record the gate results).
 
 **Create:** `apps/server/src/live/recording.ts` (done, Phase 0 kit); `apps/server/src/observer/` — `frames.ts`, `engagements.ts`, `scoring.ts`,
-`director.ts`, `sync.ts`, `profiles.ts`, `metrics.ts`, `service.ts`, `camera/{controller,null,agent}.ts`; tests in
+`director.ts`, `profiles.ts`, `metrics.ts`, `camera.ts` (shadow controller), `replay.ts`, `run.ts`, `service.ts` (live shadow mode) and
+`access.ts`, with the director hook in `live/ingestor.ts`, the observer routes and `observer:<id>` topic in `app.ts` and the
+roster-excluded rule in `auth/rbac.ts` (done, see [OBSERVER.md](OBSERVER.md)); `sync.ts` and the agent controller still to come; tests in
 `apps/server/test/observer.*.test.ts` with recorded fixtures (labelled as test data); `apps/observer-agent/` (new workspace);
-`apps/web/src/pages/ObserverConsole.vue` and `apps/web/src/components/observer/` (`TacticalMap`, `InterestTable`, `EngagementList`,
-`EventFeed`, `OnAirPanel`, `ObserverControls`, `SyncHealth`, `ProfileEditor`); `docs/OBSERVER.md`.
+`apps/web/src/pages/ObserverConsole.vue` (done as one page: on air, controls, rosters, fights, decision log, metrics) and later
+`apps/web/src/components/observer/` (`TacticalMap`, `SyncHealth`, `ProfileEditor`, still to come); `docs/OBSERVER.md`.
 
 ---
 
@@ -435,7 +438,10 @@ WebSocket, `observer:<id>` topic), `auth/rbac.ts` (roster-excluded observer acce
 
 G3, G4 and G7 can be tried today on public Watch-tab matches and replays. Only G1, G2 and G5 need your own lobby.
 
-**Test kit:** [OBSERVER_TEST_KIT.md](OBSERVER_TEST_KIT.md) (`npm run observer -- record | probe | analyze`).
+**Test kit:** [OBSERVER_TEST_KIT.md](OBSERVER_TEST_KIT.md) (`npm run observer -- record | probe | analyze`). The director core that
+the recordings feed is in [OBSERVER.md](OBSERVER.md) (`npm run observer -- replay`, shadow mode, untuned until real recordings exist).
+It also runs live in shadow mode with `OBSERVER_SHADOW=true`, with a console at `/matches/:id/observer`, staff only and never anyone
+playing in the match.
 
 **Bug found while building it (fixed):** live-events sends entity events as `…_entity_create/update/delete/leave`, while its README and
 its own connect message list `…_created/_updated/_deleted`. The normaliser only accepted the past tense, so a real match would have left

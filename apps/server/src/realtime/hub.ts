@@ -1,6 +1,6 @@
 export interface Subscriber { send(data: string): void; readonly id: string }
 
-/** Topic pub/sub for WebSocket clients. Topics: `dashboard`, `draft:<id>`, `match:<id>`, `match:<id>:mod`. */
+/** Topic pub/sub for WebSocket clients. Topics: `dashboard`, `draft:<id>`, `match:<id>`, and staff-only, roster-excluded `match:<id>:mod` and `observer:<id>`. */
 export class Hub {
   private topics = new Map<string, Set<Subscriber>>();
   subscribe(topic: string, s: Subscriber) { (this.topics.get(topic) ?? this.topics.set(topic, new Set()).get(topic)!).add(s); }

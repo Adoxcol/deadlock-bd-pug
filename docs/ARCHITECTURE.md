@@ -15,7 +15,7 @@ packages/shared  Types shared by both (draft state, WS messages, statuses)
 | `rbac` | Roles Owner > Admin > Moderator > Captain > Player > Spectator; `requireRole()` preHandler |
 | `draft` | **Pure engine** (`engine.ts`: state + action → new state or error) + `DraftService` (lock, persist, broadcast, timers) |
 | `draft/providers` | `DraftProvider` interface; `NativeDraftProvider` (full), `LinkOnlyProvider` (Deadlock Labs / external: associate URL + manual import) |
-| `realtime` | WS hub with topic subscriptions (`dashboard`, `draft:<id>`, `match:<id>`); auth from session cookie on upgrade |
+| `realtime` | WS hub with topic subscriptions (`dashboard`, `draft:<id>`, `match:<id>`, `match:<id>:mod`, `observer:<id>`); auth from session cookie on upgrade |
 | `tracker` | Identifier classification + resolution chain (Match ID → party ID lookup → manual) |
 | `live` | One SSE subscription per match → normalizer (dedupe by `(entity,index,tick)`, drop out-of-order ticks) → Redis cached state → WS (public view delayed + redacted) |
 | `results` | Idempotent result processing (`MatchResult` unique per match; rating transactions unique per (match, player)) |
@@ -32,7 +32,7 @@ clients render `turnEndsAt - (Date.now() + clockOffset)`. Server-side scheduler 
 
 ## Live pipeline
 `Deadlock live-events SSE → LiveIngestor (1 per match, leader-elected via Redis lock) → normalized MatchState → Redis → WS`.
-Public scoreboard: delayed by `PUBLIC_DELAY_SEC`, no positions, no net worth until delay passes. Moderators get the full view.
+Public scoreboard: delayed by `PUBLIC_LIVE_DELAY_SEC`, souls and net worth hidden; the map shows hero positions with the same delay. Moderators get the current, full view, unless they are playing in that match (same rule as the Smart Observer, see [OBSERVER.md](OBSERVER.md)): then they get the public view.
 State is marked `stale` if no event for 15s.
 
 

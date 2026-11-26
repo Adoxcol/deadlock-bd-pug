@@ -158,6 +158,10 @@ position bounds, which is what map calibration needs.
 `recordings/report-<id>.txt` plus, **privately**, the `.ndjson.gz` recording and the `probe-*.ndjson` log, and the anchor notes. Also say:
 whether the observer was a lobby spectator, playcast, or both; the observer PC's clock source; and anything odd you saw on screen.
 
+The same recording also drives the director in shadow mode: `npm run observer -- replay recordings/<recording>.ndjson.gz` (see
+[OBSERVER.md](OBSERVER.md)). Its default profile is untuned, so its numbers only become meaningful once real recordings have been used
+to tune it.
+
 ---
 
 ## 6. Keybind fallback (if netcon doesn't work)
@@ -197,7 +201,8 @@ The probe in `--tail` mode still records marks and Enter presses with timestamps
 
 ## Files
 
-`apps/server/src/observer/` (`cli.ts`, `record.ts`, `probe.ts`, `analyze.ts`), `apps/server/src/live/recording.ts` (file format),
+`apps/server/src/observer/` (`cli.ts`, `record.ts`, `probe.ts`, `analyze.ts`; the director files are listed in [OBSERVER.md](OBSERVER.md)),
+`apps/server/src/live/recording.ts` (file format),
 `apps/server/src/live/sse.ts` (shared SSE reader), tests in `apps/server/test/observer.test.ts`.
 
 Recording format (`dbd-live-recording/1`): gzipped NDJSON, one `{"t": <receipt ms>, "e": "<event>", "d": <data>}` per line. Lines whose

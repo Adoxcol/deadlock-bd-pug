@@ -33,6 +33,9 @@ import { createDeadlockApi } from './tracker/deadlockApi.js';
 import { compareInGame, isInactive, RANK_NAMES, refreshInGameRanks } from './tracker/inGameRank.js';
 import { resolveIdentifier } from './tracker/resolve.js';
 import { LiveManager } from './live/ingestor.js';
+import { moderatorLiveDenied, observerDenied, type ObserverAccessLookup } from './observer/access.js';
+import { DEFAULT_PROFILE, loadProfile } from './observer/profiles.js';
+import { ObserverService, observerTopic } from './observer/service.js';
 import { simulateMatch } from './sim/simulator.js';
 import { Notifier, COLORS, type Sender } from './discord/notifier.js';
 import { SignupService, signupTotal } from './discord/signups.js';
@@ -107,10 +110,14 @@ export async function buildApp(cfg: Config, opts: { discordSender?: Sender | nul
   scheduleItemLoad();
 
   // ---------- Live ----------
+  // Smart Observer in shadow mode: the director runs on every tracked match and only staff see it (see the observer routes).
+  const observer = cfg.OBSERVER_SHADOW
+    ? new ObserverService(hub, { profile: cfg.OBSERVER_PROFILE ? loadProfile(cfg.OBSERVER_PROFILE) : DEFAULT_PROFILE, log: (m) => app.log.info(m) })
+    : null;
   const live = new LiveManager(hub, cfg.LIVE_EVENTS_URL, cfg.PUBLIC_LIVE_DELAY_SEC, (id, s) => {
     void db.match.update({ where: { id }, data: { trackingState: s.simulated ? 'MATCH_COMPLETED' : 'MATCH_DATA_PENDING', endedAt: new Date(), durationSec: s.gameTime ? Math.round(s.gameTime) : null } }).catch(() => {});
     hub.publish('dashboard', 'match.updated', { id });
-  }, { recordDir: cfg.LIVE_RECORD_DIR });
+  }, { recordDir: cfg.LIVE_RECORD_DIR, listener: observer ?? undefined });
 
   /** A Deadlock match is known to be running for this row: start live tracking and tell everyone. Idempotent. */
   async function onMatchStarted(matchRowId: string) {
@@ -1022,9 +1029,56 @@ export async function buildApp(cfg: Config, opts: { discordSender?: Sender | nul
     const scored = m.result && { ...m.result, stats: m.result.stats.map((s) => ({ ...s, points: m.result!.rated ? matchPoints(withBonus(s, m.result!)) : null })) };
     return { ...publicMatch(m), result: scored, draft: draft && DraftService.publicView(draft) };
   });
+
+  // ---------- Smart Observer (shadow mode) ----------
+  const observerLookup: ObserverAccessLookup = {
+    user: (id) => db.user.findUnique({ where: { id }, select: { id: true, role: true } }),
+    match: async (id) => {
+      const m = await db.match.findUnique({ where: { id }, select: { pugId: true, draftId: true, participants: { select: { userId: true } } } });
+      return m && { pugId: m.pugId, draftId: m.draftId, participantUserIds: m.participants.flatMap((p) => p.userId ?? []) };
+    },
+    pugUserIds: async (pugId) => (await db.pugParticipant.findMany({ where: { pugId }, select: { userId: true } })).map((p) => p.userId),
+    draftUserIds: async (draftId) => {
+      const [rows, draft] = await Promise.all([db.draftParticipant.findMany({ where: { draftId }, select: { userId: true } }), drafts.get(draftId)]);
+      const st = draft?.state;
+      return [...rows.map((p) => p.userId), ...(st ? [...Object.values(st.captains).flatMap((c) => c ?? []), ...st.members.amber, ...st.members.sapphire] : [])];
+    },
+    // The live steam_id format (SteamID64 or account id) is unverified, so both forms of the linked account are compared.
+    steamIds: async (userId) => { const a = await db.steamAccount.findUnique({ where: { userId }, select: { steamId64: true, accountId: true } }); return a ? [a.steamId64, a.accountId] : []; },
+    liveSteamIds: (matchId) => Object.values(live.get(matchId, true)?.state?.players ?? {}).flatMap((p) => p.steamId ?? []),
+  };
+  const observerDeniedFor = (userId: string | null, matchId: string) => observerDenied(observerLookup, userId, matchId);
+  /** The moderator live view carries current hero positions, so it follows the observer rule: staff who are playing get the public view. */
+  const modLiveDeniedFor = (userId: string | null, matchId: string) => moderatorLiveDenied(observerLookup, userId, matchId);
   app.get('/api/matches/:id/live', async (req) => {
     const { id } = req.params as { id: string };
-    return live.get(id, isMod(req.user)) ?? { state: null, stale: true, publicDelaySec: cfg.PUBLIC_LIVE_DELAY_SEC };
+    const note = isMod(req.user) ? await modLiveDeniedFor(req.user!.id, id) : null;
+    const full = isMod(req.user) && !note;
+    const view = live.get(id, full) ?? { state: null, stale: true, publicDelaySec: cfg.PUBLIC_LIVE_DELAY_SEC };
+    return { ...view, moderatorView: full, ...(note ? { moderatorNote: note } : {}) };
+  });
+  const assertObserver = async (req: FastifyRequest, matchId: string) => {
+    const denied = await observerDeniedFor(req.user?.id ?? null, matchId);
+    if (denied) throw Object.assign(new Error(denied.error), { statusCode: denied.status });
+  };
+  const observerProfile = () => observer && { name: observer.profile.name, untuned: observer.profile.untuned };
+  app.get('/api/matches/:id/observer', { preHandler: requireRole('MODERATOR') }, async (req) => {
+    const { id } = req.params as { id: string };
+    await assertObserver(req, id);
+    return { enabled: !!observer, profile: observerProfile(), view: observer?.view(id) ?? null };
+  });
+  const observerCommand = z.discriminatedUnion('kind', [
+    z.object({ kind: z.literal('take'), target: z.number().int().min(0) }),
+    z.object({ kind: z.literal('release') }), z.object({ kind: z.literal('lock') }), z.object({ kind: z.literal('unlock') }),
+  ]);
+  app.post('/api/matches/:id/observer/command', { preHandler: requireRole('MODERATOR'), config: { rateLimit: { max: 60, timeWindow: '1 minute' } } }, async (req) => {
+    const { id } = req.params as { id: string };
+    await assertObserver(req, id);
+    if (!observer) throw Object.assign(new Error('The Smart Observer is off. Set OBSERVER_SHADOW=true on the server.'), { statusCode: 503 });
+    const cmd = observerCommand.parse(req.body);
+    const view = observer.command(id, cmd);
+    await audit(db, req.user!.id, `observer.${cmd.kind}`, 'Match', id, null, { ...cmd, shadow: true });
+    return { enabled: true, profile: observerProfile(), view };
   });
   app.post('/api/matches/:id/result', { preHandler: requireRole('MODERATOR') }, async (req) => {
     const { id } = req.params as { id: string };
@@ -1284,6 +1338,24 @@ export async function buildApp(cfg: Config, opts: { discordSender?: Sender | nul
   app.get('/ws', { websocket: true }, (socket, req) => {
     const sub = { id: randomUUID(), send: (d: string) => socket.send(d) };
     const watching = new Set<string>();
+    const observing = new Set<string>();
+    const modLive = new Set<string>();
+    const refuse = (topic: string, error: string) => { hub.unsubscribe(topic, sub); socket.send(JSON.stringify({ type: 'error', topic, payload: error })); };
+    // Rosters and roles can change after subscribing (a substitute joins, a Steam ID shows up in telemetry): check again.
+    let recheck: NodeJS.Timeout | undefined;
+    const startRecheck = () => {
+      recheck ??= setInterval(() => void (async () => {
+        const uid = req.user?.id ?? null;
+        for (const m of [...observing]) {
+          const d = await observerDeniedFor(uid, m).catch(() => ({ error: 'Access check failed' }));
+          if (d) { observing.delete(m); refuse(observerTopic(m), d.error); }
+        }
+        for (const m of [...modLive]) {
+          const why = await modLiveDeniedFor(uid, m).catch(() => 'Access check failed');
+          if (why) { modLive.delete(m); refuse(`match:${m}:mod`, why); }
+        }
+      })(), 15_000);
+    };
     socket.on('message', async (raw: Buffer) => {
       let msg: { op?: string; topic?: string };
       try { msg = JSON.parse(raw.toString()); } catch { return; }
@@ -1292,6 +1364,8 @@ export async function buildApp(cfg: Config, opts: { discordSender?: Sender | nul
       if (msg.op === 'unsub') {
         hub.unsubscribe(msg.topic, sub);
         if (kind === 'draft' && id && watching.delete(id)) { draftViewers.get(id)?.delete(sub.id); announcePresence(id); }
+        if (kind === 'observer' && id) observing.delete(id);
+        if (kind === 'match' && scope === 'mod' && id) modLive.delete(id);
         return;
       }
       if (msg.op !== 'sub') return;
@@ -1303,15 +1377,27 @@ export async function buildApp(cfg: Config, opts: { discordSender?: Sender | nul
         socket.send(JSON.stringify({ type: 'draft.state', topic: msg.topic, payload: DraftService.publicView(rec), serverNow: Date.now() })); // fresh snapshot on (re)subscribe
         const viewers = draftViewers.get(id) ?? draftViewers.set(id, new Map()).get(id)!;
         viewers.set(sub.id, req.user?.id ?? null); watching.add(id); announcePresence(id);
+      } else if (kind === 'observer' && id) {
+        const denied = await observerDeniedFor(req.user?.id ?? null, id);
+        if (denied) return socket.send(JSON.stringify({ type: 'error', topic: msg.topic, payload: denied.error }));
+        if (!observer) return socket.send(JSON.stringify({ type: 'error', topic: msg.topic, payload: 'The Smart Observer is off.' }));
+        hub.subscribe(msg.topic, sub); observing.add(id); startRecheck();
+        const v = observer.view(id);
+        if (v) socket.send(JSON.stringify({ type: 'observer.state', topic: msg.topic, payload: v, serverNow: Date.now() }));
       } else if (kind === 'match' && id) {
-        if (scope === 'mod' && !isMod(req.user)) return socket.send(JSON.stringify({ type: 'error', topic: msg.topic, payload: 'Moderators only' }));
+        if (scope === 'mod') {
+          // Same rule as the HTTP live view: staff only, and not while playing in this match.
+          const why = isMod(req.user) ? await modLiveDeniedFor(req.user!.id, id) : 'Moderators only';
+          if (why) return socket.send(JSON.stringify({ type: 'error', topic: msg.topic, payload: why }));
+          modLive.add(id); startRecheck();
+        }
         hub.subscribe(msg.topic, sub);
         const snap = live.get(id, scope === 'mod');
         if (snap) socket.send(JSON.stringify({ type: 'live.state', topic: msg.topic, payload: snap, serverNow: Date.now() }));
       }
     });
     socket.on('close', () => {
-      hub.unsubscribeAll(sub);
+      hub.unsubscribeAll(sub); clearInterval(recheck);
       for (const d of watching) { draftViewers.get(d)?.delete(sub.id); if (!draftViewers.get(d)?.size) draftViewers.delete(d); announcePresence(d); }
     });
   });

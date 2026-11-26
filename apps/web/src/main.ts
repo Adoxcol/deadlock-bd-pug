@@ -23,6 +23,7 @@ const router = createRouter({
     { path: '/matches/:matchId', component: () => import('./pages/Match.vue'), props: true },
     { path: '/matches/:matchId/replay', component: () => import('./pages/MatchReplay.vue'), props: true },
     { path: '/matches/:matchId/live', component: () => import('./pages/LiveMatch.vue'), props: true },
+    { path: '/matches/:matchId/observer', component: () => import('./pages/ObserverConsole.vue'), props: true },
     { path: '/leaderboard', component: () => import('./pages/Leaderboard.vue') },
     { path: '/players/:playerId', component: () => import('./pages/Player.vue'), props: true },
     { path: '/profile', redirect: (to) => { const s = useSession(); return s.user ? { path: `/players/${s.user.id}`, query: to.query } : '/login'; } },

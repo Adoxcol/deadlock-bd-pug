@@ -1,0 +1,256 @@
+# Smart Observer director (Phase 1, shadow mode)
+
+The director decides **who the spectator camera should show and why**. It runs on recorded telemetry (replay, §1) and live on every
+tracked match (shadow mode, §6, with a staff console), and reports its decisions and metrics. **It sends no camera commands.** The
+observer agent and the sync layer come next (see "Not built yet").
+
+Background and the reasoning behind the design: [SMART_OBSERVER_FEASIBILITY.md](SMART_OBSERVER_FEASIBILITY.md) §6–§7.
+Recording real matches: [OBSERVER_TEST_KIT.md](OBSERVER_TEST_KIT.md).
+
+> **The default profile is untuned.** Every radius, weight and threshold in `profiles.ts` is a placeholder chosen so the engine runs.
+> None has been measured on a real match. Replay output says so at the top. Read its numbers as a test of the engine, not of the camera,
+> until the profile has been tuned on real recordings (§5).
+
+---
+
+## 1. Try it
+
+```powershell
+npm run observer -- replay recordings/<recording>.ndjson.gz
+```
+
+| Option | Effect |
+|---|---|
+| `--profile <file.json>` | Overrides the default profile (§4) |
+| `--no-log` / `--max-log <n>` | Hide or shorten the decision log |
+| `--json` | Everything (decisions with every score term, segments, kill checks, metrics) as JSON |
+| `--out <file>` | Write to a file instead of the terminal |
+
+Any recording from `record`, or from the server with `LIVE_RECORD_DIR` set, works. A recording without hero positions makes the
+director stay suspended, and the report says so.
+
+**Privacy:** the report names players and shows who was about to die where. Treat it like the recording: staff only.
+
+---
+
+## 2. How it works
+
+```
+live-events payloads (recording or LiveManager)
+  └─ frames.ts       WorldModel: heroes, objectives, kills → WorldFrame at 10 steps per game second
+      └─ engagements.ts  union-find fights + stable ids across frames
+          └─ scoring.ts      explainable score per fight; ambient ranking when nobody fights
+              └─ director.ts     step(state, frame, profile, commands) → { state, decision }   (pure, deterministic)
+                  └─ camera.ts       CameraController: NullController (shadow) only, for now
+run.ts                   ShadowRun: feeds events in one at a time, steps the director, keeps log, segments and kill checks
+replay.ts + metrics.ts   a ShadowRun over a recording, report decisions and metrics
+service.ts               a ShadowRun per live match (LiveManager listener), staff-only topic and commands (§6)
+access.ts                who may see a match's observer data (§6)
+profiles.ts              default profile (placeholders) and validated overrides
+```
+
+Replay and the live service share `run.ts`, so a recording of a match replays to the same decisions the live service made. The two
+exceptions: operator commands (live only) and the wall-clock staleness check (§6).
+
+**Time** is game time (`game_time`). An event without it gets `tick / 64` plus the last tick/game-time offset (64 ticks per second is
+the interval upstream reads from the demo's server info). The director steps once all events of a tick have arrived, at most 10 times
+per game second. Decisions are stamped with game time and tick, so a later sync layer can schedule them against the observer client's
+playback (gate G5).
+
+**World model** (`frames.ts`). Uses only fields the stream provides; anything missing stays null:
+
+| Signal | Source |
+|---|---|
+| Position, velocity | `player_pawn` `position`; velocity is an EMA (`velocityTauSec`), reset on jumps faster than `teleportSpeed` |
+| Health ratio | `player_pawn` `health` / `max_health` |
+| Damage taken | Health drops, in a window that halves every `damageHalfLifeSec` |
+| Damage dealt | Rises in the controller's cumulative `hero_damage`, same window |
+| Alive | Health > 0; `hero_killed` marks the victim dead; a respawn counts only `respawnGuardSec` after the death |
+| Slot, name, team | `player_controller` `player_slot`, `steam_name`, `team` (teams 2 and 3 only) |
+| Objectives | The entity types listed in `analyze.ts` (`OBJECTIVE_TYPES`): health drops near a fight |
+| Kills | `hero_killed`; pawn indices resolved to players through the pawn's `controller` field or the controller's `pawn` |
+
+**Engagements** (`engagements.ts`). Opposing heroes within `engageRadius` are fighting. So are opposing heroes within `fireRadius` while
+either is under fire (has lost `underFireRatio` of its max health over the damage window), because Deadlock fights happen at gun range;
+the damage source isn't known, so this can also catch trooper damage. Within `threatRadius`, heroes count if they are
+closing at `minClosingSpeed` or faster with a time-to-contact up to `ttcMaxSec` (an *imminent* fight). Allies within `supportRadius` join.
+Groups with both teams are engagements. Each keeps its id while its membership overlaps, and for `engagementGraceSec` if it flickers out.
+
+**Score** (`scoring.ts`). Every term is 0–1, multiplied by its weight and the phase factor, and kept for the explanation:
+
+| Term | Meaning |
+|---|---|
+| intensity | Health bars lost in the fight over the damage window, saturating (`intensityScale`) |
+| killThreat | Highest (1 − health ratio) × pressure of any member. Pressure: enemies within the engage radius (`pressureEnemies` = full), or damage coming in. The best predictor of the next kill |
+| size | log₂(1 + heroes) / log₂(13), so a 6v6 beats a 1v1 without being worth six times as much |
+| objective | Weighted (`objectiveWeights`) objective damage within `objectiveRadius`. Which in-game objective each entity type is hasn't been verified |
+| anticipation | For an imminent fight: 1 − ttc / `ttcMaxSec`. 0.8 for a gank (two or more enemies converging on a hero with no ally near) |
+| momentum | Rise of the rest of the score over `momentumWindowSec` |
+
+Phase (early, mid, late at `phaseStartsMin`) only changes weights. The fight's **focus** is its hero most likely to be in the next kill
+(highest kill threat; pressure counts enemies within the engage radius, or within `fireRadius` while the hero is under fire), else a gank target, else the most involved hero. The **shot kind** is a recommendation: POV when each side has
+at most 2 heroes, chase for bigger fights, overhead from `overheadMinHeroes` heroes or a wide spread. When nobody fights, heroes are
+ranked for **ambient** mode by enemy proximity, low health, souls and objective damage nearby (`ambientWeights`).
+
+**Switching** (`director.ts`), in priority order:
+
+| Rule | Why code | Setting |
+|---|---|---|
+| Stale telemetry or no hero to show: suspend automation, never guess | `telemetry-stale`, `no-heroes` | `world.staleSec` |
+| Operator take: show that hero until released | `manual` | command `take` / `release` |
+| The hero on camera died: stay on the death, then follow the killer | `death-hold`, `kill-followup` | `deathHoldSec` |
+| Operator lock: keep the target | `locked` | command `lock` / `unlock` |
+| Game paused: hold | `paused` | |
+| Never stay on a dead or vanished hero | `target-dead`, `target-lost` | |
+| The target walked out of the fight being shown: stay with the fight | `refocus` | |
+| Never leave a fight whose kill threat is high (pre-kill lock) | `pre-kill-lock` | `lockThreat` |
+| No switch right after a switch | `cooldown` | `cooldownSec` |
+| Emergency: a kill is imminent elsewhere and the current shot is calm | `emergency` | `emergencyThreat`, `calmScore` |
+| Minimum hold (longer in ambient) | `min-hold` | `minHoldSec`, `ambientMinHoldSec` |
+| Ambient rotation | `ambient-rotate` | `ambientMaxHoldSec` |
+| A challenger must beat the current score + `continuityBonus` by `hysteresis`, for `confirmSec` | `confirming`, `better-shot` | |
+| A target shown in the last `pingPongWindowSec` loses `pingPongPenalty` of its score | | |
+
+A fight that reaches the hero on camera is adopted without a cut. A shot-kind change on the same hero is a `reframe`, at most every
+`reframeHoldSec`. Modes: `ambient`, `imminent`, `engaged`, `objective` (objective is the largest term), `aftermath` (after a death or the
+end of the fight on camera, `aftermathSec`), `manual`, `degraded`.
+
+---
+
+## 3. Reading a replay report
+
+| Metric | Meaning |
+|---|---|
+| Kill coverage, on camera | Victim or killer was the hero on camera when the kill happened |
+| Kill coverage, in the fight | …or the victim was in the fight on camera |
+| Anticipation | For covered kills: how long the camera had been on that hero before the kill |
+| Switches/min, hold per target | Pace of the cutting; holds exclude suspended stretches |
+| Time by mode | Share of game time per mode |
+| Suspended | Time with automation off (stale telemetry, no positions) |
+
+Kills whose victim can't be tied to a hero are listed separately and not counted. These metrics compare the camera with the telemetry;
+they don't measure what viewers think. That needs human review of the same match.
+
+The decision log lists every switch, reframe and suspension with the reason, the fight's sides, age and biggest score terms, and the
+command shadow mode would have planned.
+
+---
+
+## 4. Profiles
+
+A profile is a JSON file with any subset of `DEFAULT_PROFILE` (`apps/server/src/observer/profiles.ts`). Unknown keys, wrong types and
+non-positive radii or times are rejected; new keys are only allowed in `score.objectiveWeights` and `score.phaseWeights.*`.
+
+```json
+{
+  "name": "lan-final",
+  "untuned": false,
+  "engage": { "engageRadius": 1000, "threatRadius": 2600 },
+  "switching": { "minHoldSec": 6, "hysteresis": 0.35 },
+  "score": { "weights": { "killThreat": 2 } }
+}
+```
+
+Set `untuned` to `false` only for a profile that was actually tuned (§5); the report's warning depends on it.
+
+---
+
+## 5. Tuning (to do with real recordings)
+
+1. Record at least two real matches (test kit §3, or `LIVE_RECORD_DIR` on the server).
+2. Run `analyze` first: it gives the hero position bounds (map scale), event rates and whether `max_health` and `hero_damage` arrive.
+3. Set the radii from the data: fights in the decision log should match fights on the broadcast or the post-match replay. Too many
+   imminent fights that never happen → lower `ttcMaxSec` or `threatRadius`; supporters missing → raise `supportRadius`.
+4. Tune pacing with the metrics: kill coverage up, switches per minute and very short holds down. Change one group at a time and
+   replay the same recordings, since replays are deterministic.
+5. Have a human observer watch the same matches and compare. Their choices are also the labelled data any later learning would need.
+
+---
+
+## 6. Live shadow mode
+
+With shadow mode on, the server runs the director on every match it tracks live (real and simulated) and shows its decisions to
+observer staff as the match happens. It still **sends no camera commands**: the view says `shadow: true` and `sendsCommands: false`,
+and each decision lists the command it *would* have sent.
+
+```
+OBSERVER_SHADOW=true                     # off by default
+OBSERVER_PROFILE=./observer.json         # optional; default is the untuned profile (§4). A bad file stops the server at startup
+```
+
+### Who can see it
+
+### The console
+
+`/matches/:id/observer`, linked as **Observer** on the match page for moderators. It shows what is on air and why, the next-best
+shot, both rosters (health, fight, on air) with a **Take** button per hero, **Lock shot**, **Release take**, the live fights with
+their score terms, the decision log with the command shadow mode would have sent, and the metrics so far. It says on every visit
+that nothing is sent to a game client, that the data is undelayed and staff only, and whether the profile is untuned. Commands
+change the director's decisions only.
+
+### Who can see it
+
+The decisions say who is about to die and where a fight is about to start, so they are live competitive intelligence. Access needs
+**both**:
+
+1. Role MODERATOR or higher.
+2. Not playing in that match. The roster is the match's participants, the PUG's participants, the draft's participants, and the draft
+   state's captains and team members. As a backstop, the user's linked Steam account is compared with the Steam IDs in the live
+   telemetry (both the 64-bit ID and the account ID, because the format of the stream's `steam_id` hasn't been verified).
+
+The check runs on every request, reads the user fresh (so a role change applies at once), and is repeated every 15 seconds on an open
+WebSocket subscription; losing access ends the subscription with an error. **Limit:** a player with no roster row and no linked Steam
+account can't be recognised. Keep observer staff and players separate accounts for tournaments.
+
+The same rule covers the moderator live view (`GET /api/matches/:id/live` and the `match:<id>:mod` topic), which shows current hero
+positions on the match page. A moderator who is playing gets the public view, delayed and redacted like everyone else's, with
+`moderatorView: false` and a `moderatorNote` saying why. The page shows that note and hides its view toggle. The `:mod` subscription is
+refused with that reason, and rechecked every 15 seconds like the observer topic. The check is `moderatorLiveDenied` in
+`observer/access.ts`.
+
+### API
+
+| | Request | Result |
+|---|---|---|
+| View | `GET /api/matches/:id/observer` | `{ enabled, profile, view }`; `view` is null until the match is tracked live |
+| Command | `POST /api/matches/:id/observer/command` with `{ "kind": "take", "target": <slot> }`, `release`, `lock` or `unlock` | The updated view. Audited as `observer.<kind>`, 60 per minute. 503 when shadow mode is off, 409 after the match ended, 400 for a hero not in the match |
+| Live | WebSocket `{ "op": "sub", "topic": "observer:<matchId>" }` | `observer.state` messages: at once on every switch, reframe, suspend or resume, otherwise at most once a second, and only while someone is subscribed |
+
+Denials: 401 not logged in, 403 not staff or playing in the match, 404 unknown match. Commands go into the director's next step, the same
+way replay would apply them.
+
+### The view
+
+Status (`waiting`, `running`, `ended`), telemetry health (events, game clock, last event, stale, heroes with positions), the director
+(mode, current shot with its reason, score, challenger, manual/locked), the live engagements with their score terms and explanation,
+the roster (alive, health, on camera, fight), the newest 50 decisions and the metrics of §3 so far. **Hero positions are never in the
+view.** Simulated matches are flagged `simulated: true`.
+
+### Behaviour to know
+
+- **Stale telemetry:** a once-a-second watchdog suspends the director (`telemetry-stale`) when no event arrives for `world.staleSec`
+  of wall-clock time, and logs it once per stale stretch. It resumes on the next events. Replay can't see wall-clock gaps, so this is
+  the one decision replay doesn't reproduce.
+- **No positions, no camera:** the simulator sends no hero positions, so on simulated matches the director stays suspended
+  (`no-heroes`). That shows the plumbing works, not the director.
+- **In memory:** a run lives in the server process. A restart starts a new run when tracking resumes. Finished runs stay viewable for
+  6 hours. There's no decision log in the database yet; for a record, set `LIVE_RECORD_DIR` and replay the recording.
+
+---
+
+## 7. Not built yet
+
+| Piece | Depends on |
+|---|---|
+| Decision log in the database | Nothing |
+| Observer agent + `AgentController` (`spec_player` over netcon) | G3 (netcon) and G4 (slot numbering) |
+| `sync.ts`: schedule decisions against the observer client's playback | G5 (lead and drift) |
+| Shot kinds as commands (POV/chase/overhead) | The matching console commands are unverified |
+
+## Files
+
+`apps/server/src/observer/` — `frames.ts`, `engagements.ts`, `scoring.ts`, `director.ts`, `camera.ts`, `profiles.ts`, `metrics.ts`,
+`run.ts`, `replay.ts`, `service.ts`, `access.ts`, and the `replay` command in `cli.ts`. The listener hook is in `live/ingestor.ts`
+(`LiveListener`), the routes and the WebSocket topic in `app.ts`, the access rule in `auth/rbac.ts` (`observerDenial`). Tests with
+synthetic, labelled fixtures in `apps/server/test/observer.director.test.ts` and `observer.service.test.ts`. The console is
+`apps/web/src/pages/ObserverConsole.vue`.
