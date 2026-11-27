@@ -75,7 +75,7 @@ describe('observer start: live-events', () => {
     const f = fake({ http: (n) => n >= 3 });
     expect(await ensureLiveEvents('http://127.0.0.1:3005', f.deps)).toBe(true);
     const run = f.execs.find((e) => e[1] === 'run')!;
-    expect(run).toEqual(['docker', 'run', '-d', '--name', 'dbd-observer-live-events-3005', '--restart', 'unless-stopped', '-p', '127.0.0.1:3005:3000', '-e', 'DEADLOCK_API_KEY', 'ghcr.io/deadlock-api/deadlock-live-events:latest']);
+    expect(run).toEqual(['docker', 'run', '-d', '--name', 'dbd-observer-live-events-3005', '--restart', 'unless-stopped', '-p', '127.0.0.1:3005:3000', '-e', 'DEADLOCK_API_KEY', 'ghcr.io/deadlock-api/deadlock-api/live-events:latest']);
   });
 
   it('says what to do when Docker is missing, and never touches a live-events on another machine', async () => {

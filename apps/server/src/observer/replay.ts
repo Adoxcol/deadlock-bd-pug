@@ -2,6 +2,7 @@ import { BUILTIN_HEROES } from '../heroes.js';
 import type { RecordedLine } from '../live/recording.js';
 import { gameClock } from './analyze.js';
 import { plannedCommands } from './camera.js';
+import { StreamStartFix } from './frames.js';
 import { DEFAULT_PROFILE, type DirectorConfig } from './profiles.js';
 import { ShadowRun, type RosterEntry, type RunResult } from './run.js';
 import { TERMS, type ScoredEngagement } from './scoring.js';
@@ -19,7 +20,9 @@ const obj = (v: unknown): Record<string, unknown> => (v && typeof v === 'object'
 
 export async function replayRecording(lines: AsyncIterable<RecordedLine>, profile: DirectorConfig = DEFAULT_PROFILE): Promise<ReplayResult> {
   const run = new ShadowRun(profile);
-  for await (const l of lines) run.event(l.e, obj(l.d), l.t);
+  const fix = new StreamStartFix();
+  for await (const l of lines) for (const [n, d, t] of fix.push(l.e, obj(l.d), l.t)) run.event(n, d, t);
+  for (const [n, d, t] of fix.flush()) run.event(n, d, t);
   run.finish();
   return run.result();
 }

@@ -55,10 +55,24 @@ export interface SpectateResult {
   stoppedBy: 'operator' | 'signal' | 'stream' | 'refused';
 }
 
+/** The teams that play: Amber (2) and Sapphire (3). A controller on any other team (a lobby spectator) doesn't play. */
+const PLAYING_TEAMS = new Set([2, 3]);
+
+interface SeenController { id: unknown; name: string | null; team: number | null; since: number | null; noted: boolean }
+
+export type GuardVerdict =
+  /** `player`: on a playing team. `unknown team`: telemetry gave no team for two game seconds, so it may play. */
+  | { verdict: 'refuse'; who: string; why: 'player' | 'unknown team' }
+  /** This PC's account is in the match on a team that doesn't play (said once per controller). */
+  | { verdict: 'spectator'; who: string; team: number }
+  | { verdict: 'pass' };
+
 /**
  * Watches a match's player controllers for this PC's Steam accounts. It passes once two game seconds of telemetry (the
- * opening roster) went by with players seen and none of them this PC's, and still refuses a later match (a reconnect).
- * The telemetry's `steam_id` decides when present; the Steam name only when it isn't. A false match only stops the run.
+ * opening roster) went by with players seen and none of them this PC's playing, and still refuses a later match (a
+ * reconnect). The telemetry's `steam_id` decides when present; the Steam name only when it isn't. A controller of this PC on
+ * Amber or Sapphire is refused at once; on another team (a lobby spectator slot) it's noted and allowed; with no team for
+ * two game seconds it's refused, since it may play. A false match only stops the run.
  */
 export class PlayerGuard {
   passed = false;
@@ -66,25 +80,46 @@ export class PlayerGuard {
   refused = false;
   private firstTick: number | null = null;
   private players = 0;
+  private seen = new Map<string, SeenController>();
 
   constructor(private pc: PcAccounts, private settleTicks = 128) {}
 
-  event(name: string, data: Record<string, unknown>): { verdict: 'refuse'; who: string } | { verdict: 'pass' } | null {
+  private ours(c: SeenController): boolean {
+    return c.id !== undefined && c.id !== null && c.id !== ''
+      ? this.pc.ids.some((o) => sameAccount(c.id, o))
+      : c.name !== null && this.pc.names.includes(c.name);
+  }
+
+  event(name: string, data: Record<string, unknown>): GuardVerdict | null {
     if (this.refused) return null;
-    if (parseEntityEventName(name)?.type === 'player_controller') {
-      this.players++;
-      const id = data.steam_id;
-      const who = typeof data.steam_name === 'string' ? data.steam_name : null;
-      const hit = id !== undefined && id !== null && id !== ''
-        ? this.pc.ids.some((ours) => sameAccount(id, ours))
-        : who !== null && this.pc.names.includes(who);
-      if (hit) { this.refused = true; return { verdict: 'refuse', who: who ?? String(id) }; }
-    }
-    if (this.passed) return null;
     const tick = typeof data.tick === 'number' ? data.tick : typeof data.game_time === 'number' ? data.game_time * 64 : null;
-    if (tick === null) return null;
+    let note: GuardVerdict | null = null;
+    const ent = parseEntityEventName(name);
+    if (ent?.type === 'player_controller') {
+      const key = typeof data.entity_index === 'number' ? `#${data.entity_index}` : `${String(data.steam_id ?? '')}|${String(data.steam_name ?? '')}`;
+      if (ent.delta === 'deleted' || ent.delta === 'left') { this.seen.delete(key); return null; }
+      let c = this.seen.get(key);
+      if (!c) { c = { id: undefined, name: null, team: null, since: null, noted: false }; this.seen.set(key, c); this.players++; }
+      if (data.steam_id !== undefined && data.steam_id !== null && data.steam_id !== '') c.id = data.steam_id;
+      if (typeof data.steam_name === 'string') c.name = data.steam_name;
+      if (typeof data.team === 'number') c.team = data.team;
+      if (this.ours(c)) {
+        const who = c.name ?? String(c.id);
+        if (c.team !== null && PLAYING_TEAMS.has(c.team)) { this.refused = true; return { verdict: 'refuse', who, why: 'player' }; }
+        if (c.team !== null && !c.noted) { c.noted = true; note = { verdict: 'spectator', who, team: c.team }; }
+      }
+    }
+    if (tick === null) return note;
+    let pending = false;
+    for (const c of this.seen.values()) {
+      if (c.team !== null || !this.ours(c)) continue;
+      c.since ??= tick;
+      if (tick - c.since >= this.settleTicks) { this.refused = true; return { verdict: 'refuse', who: c.name ?? String(c.id), why: 'unknown team' }; }
+      pending = true;
+    }
+    if (this.passed || note) return note;
     this.firstTick ??= tick;
-    if (this.players > 0 && tick - this.firstTick >= this.settleTicks) { this.passed = true; return { verdict: 'pass' }; }
+    if (this.players > 0 && !pending && tick - this.firstTick >= this.settleTicks) { this.passed = true; return { verdict: 'pass' }; }
     return null;
   }
 }
@@ -127,7 +162,9 @@ export async function runSpectate(o: SpectateOptions): Promise<SpectateResult> {
       return;
     }
     if (sendRaw(`playcast "${broadcastUrl}"`)) { playcastSent = true; log(`${wall()}  sent playcast for ${broadcastUrl}`); }
+    else if (!dry) log(`${wall()}  playcast not sent: ${notOpen()}`);
   };
+  const notOpen = () => (link ? "the console hasn't answered its check" : 'the console opens once the roster check passes');
 
   const label = (controller: number) => {
     const r = agent.hero(controller);
@@ -151,10 +188,12 @@ export async function runSpectate(o: SpectateOptions): Promise<SpectateResult> {
   });
   const guard = o.thisPc && (o.thisPc.ids.length || o.thisPc.names.length) ? new PlayerGuard(o.thisPc) : null;
   if (guard) agent.gate = { reason: 'roster', note: "checking that none of this PC's Steam accounts plays in this match" };
-  let refused: { who: string; afterPass: boolean } | null = null;
+  let refused: { who: string; why: 'player' | 'unknown team'; afterPass: boolean } | null = null;
   let quitByOperator = false;
 
-  if (!dry) {
+  // With a roster check, the client's console is left alone until it passes: nothing reaches a game this PC may play.
+  const openConsole = () => {
+    if (dry || link) return;
     link = new NetconLink({
       host: o.host, port: o.port!, allowRemote: o.allowRemote,
       onLine: (line, at) => { clog.write('out', line); agent.consoleLine(line, at); },
@@ -168,11 +207,12 @@ export async function runSpectate(o: SpectateOptions): Promise<SpectateResult> {
       },
     });
     link.start();
-  }
+  };
+  if (!guard) openConsole();
 
   log([
     `Smart Observer spectator. Profile "${o.profile.name}"${o.profile.untuned ? ' (UNTUNED: placeholder numbers until tuned on real recordings)' : ''}.`,
-    dry ? 'DRY RUN: no game console, so commands are printed, never sent.' : `Client console: netcon ${o.host}:${o.port}. Commands are held until it answers a check (whether Deadlock opens netcon is gate G3).`,
+    dry ? 'DRY RUN: no game console, so commands are printed, never sent.' : `Client console: netcon ${o.host}:${o.port}${guard ? ', opened once the roster check passes' : ''}. Commands are held until it answers a check (whether Deadlock opens netcon is gate G3).`,
     `Targeting: ${targetingText(o.targeting)}. Unverified (gate G4): if the camera shows a different player than the one named ON AIR, type :offset 1 (or -1), or :target name.`,
     guard
       ? `This PC's Steam accounts (${o.thisPc!.names.join(', ') || `${o.thisPc!.ids.length} account(s)`}): nothing is shown or sent until the roster shows none of them plays in this match.`
@@ -195,7 +235,7 @@ export async function runSpectate(o: SpectateOptions): Promise<SpectateResult> {
       `director   ${d ? `${d.mode} · ${d.action} · ${d.why}${d.shot ? ` · wants ${label(d.shot.target)}` : ''}` : 'no decision yet'}`,
       `picture    delay ${s.lead ? `${secs(s.lead.sec)} from ${s.lead.source} (${s.lead.samples} sample${s.lead.samples === 1 ? '' : 's'})` : 'unknown'} · showing ${s.clientTime === null ? '?' : gameClock(s.clientTime)} · telemetry at ${s.edge === null ? '?' : gameClock(s.edge)}`,
       `camera     ${s.hold ? `holding (${s.hold.reason}): ${s.hold.note}` : 'driving'} · ${s.queued} decision(s) waiting for the picture · ${s.sent} cuts sent`,
-      `console    ${dry ? 'dry run' : `${link!.state}: ${link!.note}`} · targeting ${targetingText(agent.targeting)}`,
+      `console    ${dry ? 'dry run' : link ? `${link.state}: ${link.note}` : 'not opened until the roster check passes'} · targeting ${targetingText(agent.targeting)}`,
     ].join('\n');
   };
   const roster = () => {
@@ -221,7 +261,7 @@ export async function runSpectate(o: SpectateOptions): Promise<SpectateResult> {
         log(r ? `${wall()}  mark: kill at ${gameClock(r.killTime)} is on screen, so the picture is ${secs(r.leadSec)} behind telemetry (now ${secs(agent.clock.lead(Date.now())?.sec)})` : `${wall()}  mark: no kill received in the last 30 s to match it to`);
         return;
       }
-      if (line.startsWith('!')) { const cmd = line.slice(1).trim(); log(dry ? 'dry run: no console' : sendRaw(cmd) ? `${wall()}  sent: ${cmd}` : `${wall()}  not sent: the console hasn't answered its check`); return; }
+      if (line.startsWith('!')) { const cmd = line.slice(1).trim(); log(dry ? 'dry run: no console' : sendRaw(cmd) ? `${wall()}  sent: ${cmd}` : `${wall()}  not sent: ${notOpen()}`); return; }
       if (!line.startsWith(':')) { log('Commands start with ":" (or "!" for a raw console command). :help lists them.'); return; }
       const [cmd, ...args] = line.slice(1).split(/\s+/); const arg = args.join(' ');
       switch (cmd) {
@@ -250,7 +290,7 @@ export async function runSpectate(o: SpectateOptions): Promise<SpectateResult> {
           break;
         }
         case 'status': log(status()); break;
-        case 'roster': log(roster()); break;
+        case 'roster': log(guard && !guard.passed ? 'The roster is shown once the check that this PC doesn\'t play in the match passes.' : roster()); break;
         case 'playcast': playcast(); break;
         case 'help': log(SPECTATE_KEYS); break;
         case 'quit': case 'q': quitByOperator = true; stop.abort(); break;
@@ -268,25 +308,32 @@ export async function runSpectate(o: SpectateOptions): Promise<SpectateResult> {
         if (refused) return;
         const g = guard?.event(name, data);
         if (g?.verdict === 'refuse') {
-          refused = { who: g.who, afterPass: guard!.passed };
+          refused = { who: g.who, why: g.why, afterPass: guard!.passed };
           agent.gate = { reason: 'roster', note: 'this PC plays in this match' };
           stop.abort();
           return;
         }
-        if (g?.verdict === 'pass') { agent.gate = null; log(`${wall(at)}  roster checked: none of this PC's Steam accounts plays in this match.`); }
+        if (g?.verdict === 'spectator') log(`${wall(at)}  "${g.who}", a Steam account that uses this PC, is in this match on team ${g.team}, which doesn't play (a spectator slot). Allowed.`);
+        if (g?.verdict === 'pass') {
+          agent.gate = null; log(`${wall(at)}  roster checked: none of this PC's Steam accounts plays in this match.`);
+          openConsole();
+        }
         agent.event(name, data, at);
       },
       onBroadcastUrl: (url) => { broadcastUrl = url; if (o.playcast && link?.verified && !playcastSent) playcast(); },
     });
     recording = r.path;
   } finally {
-    clearInterval(timer); clearInterval(statusTimer); rl.close(); link?.stop();
+    // `link` is set in a callback, which TypeScript's narrowing doesn't see.
+    clearInterval(timer); clearInterval(statusTimer); rl.close(); (link as NetconLink | null)?.stop();
     agent.run.finish();
     await clog.close();
   }
   if (refused) {
-    const r = refused as { who: string; afterPass: boolean };
-    log(`\nSTOPPED: "${r.who}", a Steam account that uses this PC, is a player in this match. The spectator never runs for a match`);
+    const r = refused as { who: string; why: 'player' | 'unknown team'; afterPass: boolean };
+    log(r.why === 'player'
+      ? `\nSTOPPED: "${r.who}", a Steam account that uses this PC, is a player in this match. The spectator never runs for a match`
+      : `\nSTOPPED: "${r.who}", a Steam account that uses this PC, is in this match and telemetry didn't say its team, so it may play. The spectator never runs for a match`);
     log(`this PC plays in, so a player can't get live information about their own match. ${r.afterPass ? 'They joined after the start; the spectator stopped then.' : 'Nothing was shown or sent.'}`);
     return { recording, consoleLog: clog.path, sent: agent.sent, stoppedBy: 'refused' };
   }

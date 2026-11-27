@@ -1,11 +1,13 @@
 import { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import net, { type AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { PassThrough } from 'node:stream';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { SpectatorAgent, type AgentLink } from '../src/observer/agent.js';
 import { ClientTracker, consoleTrouble, LogTail, parseGameLogLine, situation } from '../src/observer/gamelog.js';
 import { DEFAULT_PROFILE } from '../src/observer/profiles.js';
-import { PlayerGuard, type SpectateOptions, type SpectateResult } from '../src/observer/spectate.js';
+import { PlayerGuard, runSpectate, type SpectateOptions, type SpectateResult } from '../src/observer/spectate.js';
 import { ensureConsole, followClient, GameWatch, runStart, type ConsoleProbe, type StartDeps } from '../src/observer/start.js';
 import { findDeadlock, pcAccounts, sameAccount, steamLibraries, type SteamReader } from '../src/observer/steam.js';
 import { PlaybackClock } from '../src/observer/sync.js';
@@ -45,16 +47,19 @@ describe('game log: lines and the client state', () => {
     expect(parseGameLogLine('11/26 08:38:31 Source2Shutdown')).toEqual({ kind: 'shutdown' });
   });
 
-  it('tells a match this account plays from one it watches, and follows it out again', () => {
+  it('tells a match joined through a lobby or matchmaking from one loaded otherwise, and follows it out again', () => {
+    // OnMatchFormed comes for a lobby's players and its spectators alike (both seen in real logs), so it can't say "playing".
     const t = new ClientTracker();
     expect(situation(feed(t, L.launch(), L.hideout()), true)).toEqual({ kind: 'menu' });
-    expect(situation(feed(t, L.ticket('111'), L.formed()), true)).toEqual({ kind: 'playing', matchId: '111' });
-    expect(situation(feed(t, L.matchMap()), true)).toEqual({ kind: 'playing', matchId: '111' });
+    expect(situation(feed(t, L.ticket('111'), L.formed()), true)).toEqual({ kind: 'joining', matchId: '111' });
+    expect(situation(feed(t, L.matchMap()), true)).toEqual({ kind: 'formed', matchId: '111' });
     expect(situation(feed(t, L.leave()), true)).toEqual({ kind: 'menu' });
     expect(situation(feed(t, L.ticket('222')), true)).toEqual({ kind: 'joining', matchId: '222' });
     expect(situation(feed(t, L.matchMap()), true)).toEqual({ kind: 'watching', matchId: '222' });
-    // OnMatchFormed before the ticket still counts as playing.
-    expect(situation(feed(t, L.leave(), L.formed(), L.ticket('333'), L.matchMap()), true)).toEqual({ kind: 'playing', matchId: '333' });
+    // OnMatchFormed before the ticket counts too.
+    expect(situation(feed(t, L.leave(), L.formed(), L.ticket('333'), L.matchMap()), true)).toEqual({ kind: 'formed', matchId: '333' });
+    // OnMatchFormed with no ticket line at all (seen in a real log): no match ID.
+    expect(situation(feed(t, L.leave(), L.formed(), L.matchMap()), true)).toEqual({ kind: 'formed', matchId: null });
   });
 
   it('knows when the game is closed, or runs without writing its log', () => {
@@ -137,9 +142,13 @@ describe('spectate: never for a match this PC plays in', () => {
     const g = new PlayerGuard(pc);
     const verdicts: string[] = [];
     const lines = [...syntheticRecording().filter((l) => !l.e.startsWith('_')).map((l) => ({ e: l.e, d: l.d as Record<string, unknown> })), ...extra];
-    for (const l of lines) { const v = g.event(l.e, l.d); if (v) verdicts.push(v.verdict === 'refuse' ? `refuse ${v.who}` : `pass at ${l.d.game_time}`); }
+    for (const l of lines) {
+      const v = g.event(l.e, l.d);
+      if (v) verdicts.push(v.verdict === 'refuse' ? `refuse ${v.who}${v.why === 'unknown team' ? ' (no team)' : ''}` : v.verdict === 'spectator' ? `spectator ${v.who} on ${v.team}` : `pass at ${l.d.game_time}`);
+    }
     return verdicts;
   };
+  const tickAt = (tick: number) => ({ e: 'player_pawn_entity_update', d: { tick, game_time: tick / 64, entity_index: 1 } });
 
   it('passes once two game seconds went by without this PC in the roster', () => {
     expect(run({ ids: ['76561198000000099'], names: ['Nobody'] })).toEqual(['pass at 2']);
@@ -148,9 +157,50 @@ describe('spectate: never for a match this PC plays in', () => {
   it('refuses at once when this PC is a player, by steam_id, and by name only when there is no steam_id', () => {
     expect(run({ ids: ['76561198000000003'], names: [] })).toEqual(['refuse Cy']);
     expect(run({ ids: [], names: ['Cy'] })).toEqual(['pass at 2']); // the roster has steam_ids, so a name alone doesn't decide
-    const late = { e: 'player_controller_entity_update', d: { tick: 900, game_time: 14, entity_index: 9, steam_name: 'Late' } };
+    const late = { e: 'player_controller_entity_create', d: { tick: 900, game_time: 14, entity_index: 9, steam_name: 'Late', team: 3 } };
     expect(run({ ids: [], names: ['Late'] }, [late])).toEqual(['pass at 2', 'refuse Late']);
   });
+
+  it('allows this PC in a spectator slot, and refuses it when telemetry never says its team', () => {
+    const spec = { e: 'player_controller_entity_create', d: { tick: 10, game_time: 10 / 64, entity_index: 20, steam_id: '76561198000000077', steam_name: 'Watcher', team: 1 } };
+    expect(run({ ids: ['76561198000000077'], names: [] }, [spec, tickAt(2000)])).toEqual(['pass at 2', 'spectator Watcher on 1']);
+    // Moved to a playing team later: refused then.
+    const joins = { e: 'player_controller_entity_update', d: { tick: 2100, game_time: 2100 / 64, entity_index: 20, team: 2 } };
+    expect(run({ ids: ['76561198000000077'], names: [] }, [spec, joins])).toEqual(['pass at 2', 'spectator Watcher on 1', 'refuse Watcher']);
+    // No team at all: waits two game seconds for one, then refuses, since it may play.
+    const noTeam = { e: 'player_controller_entity_create', d: { tick: 900, game_time: 900 / 64, entity_index: 21, steam_id: '76561198000000078', steam_name: 'Unsure' } };
+    expect(run({ ids: ['76561198000000078'], names: [] }, [noTeam, tickAt(1000)])).toEqual(['pass at 2']);
+    expect(run({ ids: ['76561198000000078'], names: [] }, [noTeam, tickAt(1000), tickAt(1030)])).toEqual(['pass at 2', 'refuse Unsure (no team)']);
+  });
+
+  it("doesn't touch the game's console until the roster check passes, and never when this PC plays", async () => {
+    // A fake game console that counts connections, and a fake live-events that streams the synthetic match and stays open.
+    let connections = 0;
+    const server = net.createServer((sock) => { connections++; sock.on('error', () => {}); });
+    await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+    const port = (server.address() as AddressInfo).port;
+    const sse = syntheticRecording().filter((l) => !l.e.startsWith('_') && l.e !== 'end').map((l) => `event: ${l.e}\ndata: ${JSON.stringify(l.d)}\n\n`).join('');
+    const fetchImpl = (async (_url: string, init?: RequestInit) => new Response(new ReadableStream({
+      start(c) { c.enqueue(new TextEncoder().encode(sse)); init?.signal?.addEventListener('abort', () => c.close(), { once: true }); },
+    }), { status: 200 })) as typeof fetch;
+    const spectate = (ids: string[], signal?: AbortSignal) => runSpectate({
+      stream: { broadcastUrl: 'https://a.steamcontent.com/tv/1', liveEventsUrl: 'http://le', apiUrl: 'https://api.test', outDir: tempDir(), syncPoll: false, maxReconnects: 0, fetchImpl },
+      host: '127.0.0.1', port, allowRemote: false, profile: DEFAULT_PROFILE, targeting: { by: 'slot', offset: 0 }, leadSec: 0, anticipationSec: 1.5,
+      playcast: false, tvDebug: true, signal, input: new PassThrough(), log: () => {}, thisPc: { ids, names: [] },
+    });
+    try {
+      // Cy (team 3) uses this PC: stopped at the roster, and the console was never opened.
+      expect(await spectate(['76561198000000003'])).toMatchObject({ stoppedBy: 'refused', sent: 0 });
+      await new Promise((r) => setTimeout(r, 100));
+      expect(connections).toBe(0);
+      // Nobody in the match uses this PC: the console opens once the check passes.
+      const ac = new AbortController();
+      const run = spectate(['76561198000000099'], ac.signal);
+      await vi.waitFor(() => expect(connections).toBe(1), { timeout: 5000 });
+      ac.abort();
+      expect(await run).toMatchObject({ stoppedBy: 'signal' });
+    } finally { server.close(); }
+  }, 10_000);
 
   it("the agent's gate holds every command, an operator take included", () => {
     const sent: string[] = [];
@@ -210,7 +260,8 @@ describe('launcher: why the console stayed shut', () => {
 });
 
 describe('launcher: following the client', () => {
-  it('starts for each match the client watches, stops when it leaves, and never for a match it plays', async () => {
+  // After 111 the client joins 222 through a lobby (OnMatchFormed); then it leaves and watches 333 (whose run ends with :quit).
+  const followThree = async (rosterCheck: boolean, run222: Partial<SpectateResult>) => {
     const path = join(tempDir(), 'console.log');
     write(path, L.launch(), L.hideout());
     const f = fakeDeps();
@@ -218,20 +269,29 @@ describe('launcher: following the client', () => {
     const follow = followClient(new GameWatch(path), f.deps, undefined, async (matchId, signal): Promise<Partial<SpectateResult>> => {
       runs.push(matchId);
       if (matchId === '333') return { stoppedBy: 'operator' };
+      if (matchId === '222') return run222;
       if (matchId === '111') setTimeout(() => append(path, L.leave(), L.ticket('222'), L.formed(), L.matchMap()), 20);
       await new Promise<void>((r) => signal.addEventListener('abort', () => r(), { once: true }));
       return { stoppedBy: 'signal' };
-    });
+    }, rosterCheck);
     await new Promise((r) => setTimeout(r, 50));
     append(path, L.ticket('111'), L.matchMap());
-    // After 111 the client plays 222; then it leaves and watches 333 (whose run ends with :quit).
     const waitFor = async (re: RegExp) => { for (let i = 0; i < 400 && !re.test(f.text()); i++) await new Promise((r) => setTimeout(r, 10)); };
-    await waitFor(/playing match 222/);
+    await waitFor(rosterCheck ? /Not starting again for match 222/ : /in match 222, which it joined through a lobby/);
     append(path, L.leave(), L.ticket('333'), L.matchMap());
     expect(await follow).toBe(0);
-    expect(runs).toEqual(['111', '333']);
     expect(f.text()).toMatch(/The client left match 111/);
-    expect(f.text()).toMatch(/This PC is playing match 222\. The spectator never runs/);
+    return { runs, text: f.text() };
+  };
+
+  it('starts for each match the client watches and stops when it leaves; a lobby match only with the roster check', async () => {
+    const without = await followThree(false, { stoppedBy: 'stream' });
+    expect(without.runs).toEqual(['111', '333']);
+    expect(without.text).toMatch(/Steam accounts weren't found, so nothing could check that it doesn't play this match: not starting/);
+    // With this PC's accounts known it starts, and the roster check finds a player: not started again for that match.
+    const withCheck = await followThree(true, { stoppedBy: 'refused' });
+    expect(withCheck.runs).toEqual(['111', '222', '333']);
+    expect(withCheck.text).toMatch(/Starting the spectator for match 222\. It checks the match roster first/);
   }, 10_000);
 
   it('runStart finds the game and the accounts through Steam and follows the client by default', async () => {

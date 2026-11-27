@@ -6,9 +6,11 @@ import { StringDecoder } from 'node:string_decoder';
  * tells the observer launcher what the client on this PC is doing (in the hideout, joining a match and which one, playing
  * it, back out) and why its console didn't open, without touching the game: the file is only read.
  *
- * The lines used here were read from a real Deadlock log (a match played, November 2026). What a *spectated* match writes
- * is unverified: whether it has the same `match_id=` ticket line, and that `OnMatchFormed` appears only for a match the
- * account plays in. Both are treated cautiously: no match ID means no automatic start, and `OnMatchFormed` means playing.
+ * The lines used here were read from real Deadlock logs (November 2026): a match played, and a private lobby's match
+ * watched from its spectator slot. The spectated one wrote the same `match_id=` ticket line, and `OnMatchFormed` too, so
+ * `OnMatchFormed` only says the client joined through a lobby or matchmaking, not whether it plays: the spectator's
+ * roster check (spectate.ts) decides that. A match watched another way (e.g. from the client's match list) is unverified.
+ * No match ID means no automatic start.
  */
 
 export type GameLogEvent =
@@ -16,7 +18,7 @@ export type GameLogEvent =
   | { kind: 'launch'; args: string }
   /** The client got a ticket for a match server: the match it is joining. */
   | { kind: 'ticket'; matchId: string }
-  /** Matchmaking formed a match for this account (seen when playing one). */
+  /** A lobby or matchmaking formed a match for this account: logged for players and for a lobby's spectators alike. */
   | { kind: 'formed' }
   | { kind: 'map'; map: string }
   /** A console line about the network console (`-netconport`). */
@@ -51,14 +53,14 @@ export interface ClientState {
   matchId: string | null;
   /** A match map is loaded. */
   inMatch: boolean;
-  /** Matchmaking formed this match for this account: it is playing, not watching. */
-  playing: boolean;
+  /** The client joined this match through a lobby or matchmaking (`OnMatchFormed`): as a player or a lobby spectator. */
+  formed: boolean;
   /** The last console line about the network console, this session. */
   netcon: string | null;
 }
 
 export class ClientTracker {
-  state: ClientState = { sessions: 0, args: null, map: null, matchId: null, inMatch: false, playing: false, netcon: null };
+  state: ClientState = { sessions: 0, args: null, map: null, matchId: null, inMatch: false, formed: false, netcon: null };
   private formedPending = false;
 
   /** Feeds one log line; returns its event when it changed anything. */
@@ -68,26 +70,30 @@ export class ClientTracker {
     const s = this.state;
     switch (e.kind) {
       case 'launch':
-        this.state = { sessions: s.sessions + 1, args: e.args, map: null, matchId: null, inMatch: false, playing: false, netcon: null };
+        this.state = { sessions: s.sessions + 1, args: e.args, map: null, matchId: null, inMatch: false, formed: false, netcon: null };
         this.formedPending = false;
         break;
       case 'ticket':
-        s.matchId = e.matchId; s.inMatch = false; s.playing = this.formedPending; this.formedPending = false;
+        s.matchId = e.matchId; s.inMatch = false; s.formed = this.formedPending; this.formedPending = false;
         break;
       case 'formed':
-        // Logged right after the ticket when playing; kept for the next ticket in case it ever comes first.
-        if (s.matchId && !s.inMatch) s.playing = true; else this.formedPending = true;
+        // Logged after the ticket (both real logs); kept for the next ticket in case it ever comes first.
+        if (s.matchId && !s.inMatch) s.formed = true; else this.formedPending = true;
         break;
       case 'map':
         s.map = e.map;
-        if (OUT_OF_MATCH.has(e.map)) { s.inMatch = false; s.matchId = null; s.playing = false; this.formedPending = false; }
-        else s.inMatch = true;
+        if (OUT_OF_MATCH.has(e.map)) { s.inMatch = false; s.matchId = null; s.formed = false; this.formedPending = false; }
+        else {
+          // A real log (November 2026) had OnMatchFormed and the match map with no `match_id=` ticket line between them.
+          s.inMatch = true;
+          if (this.formedPending) { s.formed = true; this.formedPending = false; }
+        }
         break;
       case 'netcon':
         s.netcon = e.line;
         break;
       case 'shutdown':
-        this.state = { ...s, args: null, map: null, matchId: null, inMatch: false, playing: false };
+        this.state = { ...s, args: null, map: null, matchId: null, inMatch: false, formed: false };
         this.formedPending = false;
         break;
     }
@@ -160,7 +166,9 @@ export type Situation =
   | { kind: 'unlogged' }
   | { kind: 'menu' }
   | { kind: 'joining'; matchId: string }
-  | { kind: 'playing'; matchId: string | null }
+  /** In a match it joined through a lobby or matchmaking: as a player or from a spectator slot, the log doesn't say. */
+  | { kind: 'formed'; matchId: string | null }
+  /** In a match it loaded without `OnMatchFormed`. */
   | { kind: 'watching'; matchId: string | null };
 
 /** `running`: whether deadlock.exe runs (null when that can't be checked on this system). */
@@ -170,8 +178,8 @@ export function situation(s: ClientState, running: boolean | null, problem: stri
     if (problem && problem !== 'no log file yet') return { kind: 'no-log', why: problem };
     return running ? { kind: 'unlogged' } : { kind: 'closed' };
   }
-  if (s.inMatch) return s.playing ? { kind: 'playing', matchId: s.matchId } : { kind: 'watching', matchId: s.matchId };
-  if (s.matchId) return s.playing ? { kind: 'playing', matchId: s.matchId } : { kind: 'joining', matchId: s.matchId };
+  if (s.inMatch) return { kind: s.formed ? 'formed' : 'watching', matchId: s.matchId };
+  if (s.matchId) return { kind: 'joining', matchId: s.matchId };
   return { kind: 'menu' };
 }
 
@@ -182,7 +190,9 @@ export function describeSituation(s: Situation): string {
     case 'unlogged': return 'Deadlock is running without writing its log, so I can\'t see what it watches. Restart it with -condebug in its launch options.';
     case 'menu': return 'Deadlock is in the menu or hideout. Spectate a match in the client and I\'ll pick it up.';
     case 'joining': return `The client is joining match ${s.matchId}…`;
-    case 'playing': return `This PC is playing${s.matchId ? ` match ${s.matchId}` : ' a match'}. The spectator never runs for a match this PC plays in; waiting until it leaves.`;
+    case 'formed': return s.matchId
+      ? `The client is in match ${s.matchId}, which it joined through a lobby or matchmaking: as a player or from a spectator slot, its log doesn't say.`
+      : 'The client is in a match it joined through a lobby or matchmaking, but its log didn\'t say which one, so I can\'t start. If this PC is spectating, quit (Ctrl+C) and start again with "Type a match ID".';
     case 'watching': return s.matchId
       ? `The client is watching match ${s.matchId}.`
       : 'The client is in a match, but its log didn\'t say which one (unverified for spectating), so I can\'t start. Quit (Ctrl+C) and start again with "Type a match ID".';

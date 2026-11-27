@@ -57,7 +57,7 @@ GC broadcast → so it is subject to the live/url spectate quota and to whatever
 | Positions | ✅ | `player_pawn.position` — **competitive-integrity risk**; never forwarded to public clients |
 | Spectator delay | ⚠️ | not documented; broadcast is inherently delayed (Source 2 tv_delay). Display "delay unknown" + our own configurable public delay |
 | Private custom matches | ⚠️ **Unverified** | depends on whether GC returns a broadcast for private lobbies. Lobby create option `is_publicly_visible` exists — recommend setting it true for tracked PUGs. Must be tested with a real match |
-| Hosted vs self-hosted | ✅ | Docker image `ghcr.io/deadlock-api/deadlock-live-events:latest`, port 3000, optional `DEADLOCK_API_KEY`. Hosted URL not verified → configure via `LIVE_EVENTS_URL` |
+| Hosted vs self-hosted | ✅ | Docker image `ghcr.io/deadlock-api/deadlock-api/live-events:latest`, port 3000, optional `DEADLOCK_API_KEY`. Hosted URL not verified → configure via `LIVE_EVENTS_URL` |
 
 ## 4. Deadlock Labs draft (`deadlocklabs.gg/draft-pick/`)
 

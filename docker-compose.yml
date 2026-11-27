@@ -29,7 +29,7 @@ services:
   # In this compose network set LIVE_EVENTS_URL=http://live-events:3000.
   # Port 3000 is published so `npm run dev` can use LIVE_EVENTS_URL=http://localhost:3000.
   live-events:
-    image: ghcr.io/deadlock-api/deadlock-live-events:latest
+    image: ghcr.io/deadlock-api/deadlock-api/live-events:latest
     profiles: ["live"]
     ports: ["127.0.0.1:3000:3000"]
     environment: { DEADLOCK_API_KEY: "${DEADLOCK_API_KEY:-}" }

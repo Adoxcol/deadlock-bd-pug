@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { NullController, plannedCommands } from '../src/observer/camera.js';
 import { initialState, step, type Decision, type DirectorCommand, type DirectorState } from '../src/observer/director.js';
 import { detectEngagements, emptyTracker, timeToContact, trackEngagements } from '../src/observer/engagements.js';
-import { WorldModel, type HeroFrame, type ObjectiveFrame, type WorldFrame } from '../src/observer/frames.js';
+import { StreamStartFix, WorldModel, type HeroFrame, type ObjectiveFrame, type WorldFrame } from '../src/observer/frames.js';
 import { computeMetrics } from '../src/observer/metrics.js';
 import { DEFAULT_PROFILE, resolveProfile, type DirectorConfig } from '../src/observer/profiles.js';
 import { formatReplay, replayRecording } from '../src/observer/replay.js';
@@ -360,5 +360,55 @@ describe('observer shadow replay (synthetic recording)', () => {
     expect(m.coverageInShot).toBeCloseTo(2 / 3, 9);
     expect(m.holdSec).toEqual({ median: 55, p10: 19, p90: 91 });
     expect(m.anticipationSec!.median).toBe(6);
+  });
+});
+
+describe('observer stream start fix (synthetic streams)', () => {
+  // The shape live-events sent in November 2026: a stream's first ticks carry raw tick / 64, then the real clock.
+  const feed = (fix: StreamStartFix, events: Array<[number, number]>) =>
+    events.flatMap(([tick, gameTime]) => fix.push('e', { tick, game_time: gameTime }).map(([, d]) => [d.tick, d.game_time]));
+  // The bare payload at tick 0 that opens each stream is passed on without its tick and time.
+  const MARK = [undefined, undefined];
+
+  it('times the raw first ticks back from the real clock', () => {
+    const fix = new StreamStartFix();
+    expect(feed(fix, [[0, 0], [64000, 1000], [64000, 1000], [64001, 1000], [64002, 900], [64003, 900 + 1 / 64]])).toEqual([
+      MARK, [64000, 900 - 2 / 64], [64000, 900 - 2 / 64], [64001, 900 - 1 / 64], [64002, 900], [64003, 900 + 1 / 64],
+    ]);
+  });
+
+  it('fixes each stream again after a reconnect (tick 0)', () => {
+    const fix = new StreamStartFix();
+    expect(feed(fix, [[0, 0], [6400, 100], [6401, 50], [6402, 50 + 1 / 64], [0, 0], [12800, 200], [12801, 150]])).toEqual([
+      MARK, [6400, 50 - 1 / 64], [6401, 50], [6402, 50 + 1 / 64], MARK, [12800, 150 - 1 / 64], [12801, 150],
+    ]);
+  });
+
+  it('passes a consistent stream unchanged, and a real first clock at once', () => {
+    const consistent: Array<[number, number]> = [[0, 0], [640, 10], [641, 641 / 64], [642, 642 / 64], [0, 0], [700, 700 / 64], [701, 701 / 64]];
+    expect(feed(new StreamStartFix(), consistent)).toEqual(consistent.map(([t, g]) => (t === 0 ? MARK : [t, g])));
+    const fix = new StreamStartFix();
+    expect(fix.push('e', { tick: 6400, game_time: 37 })).toHaveLength(1);
+    expect(fix.flush()).toEqual([]);
+  });
+
+  it('keeps the time of a tick-0 payload that carries game data, and the marker\'s other fields', () => {
+    const fix = new StreamStartFix();
+    const create = { tick: 0, game_time: 0, entity_index: 1, team: 2 };
+    expect(fix.push('player_controller_entity_create', create)).toEqual([['player_controller_entity_create', create, undefined]]);
+    expect(fix.push('tick_end', { event_type: 'tick_end', tick: 0, game_time: 0 }, 5)).toEqual([['tick_end', { event_type: 'tick_end' }, 5]]);
+  });
+
+  it('times a replay of a stream joined mid-match from its first real game time, not 0:00', async () => {
+    // The synthetic match moved to 28:54 (with 60 s before its start, so its clock isn't raw ticks), opened like a real stream.
+    const at = 1734; const ticks = (at + 60) * 64;
+    const moved = syntheticRecording().map((l) => (l.e.startsWith('_') ? l
+      : { ...l, d: { ...(l.d as Record<string, unknown>), tick: ((l.d as { tick: number }).tick) + ticks, game_time: ((l.d as { game_time: number }).game_time) + at } }));
+    const lines = [moved[0]!, { t: 900, e: 'tick_end', d: { event_type: 'tick_end', tick: 0, game_time: 0 } }, ...moved.slice(1)];
+    const r = await replayRecording(iterLines(lines));
+    expect(r.start).toBeCloseTo(at, 5);
+    expect(r.log[0]).toMatchObject({ action: 'switch', why: 'initial' });
+    expect(r.metrics).toMatchObject({ suspendedSec: 0, kills: 1 });
+    expect(r.metrics!.durationSec).toBeCloseTo(15, 5);
   });
 });

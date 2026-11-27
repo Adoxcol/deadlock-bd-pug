@@ -60,6 +60,12 @@ the interval upstream reads from the demo's server info). The director steps onc
 per game second. Decisions are stamped with game time and tick, so a later sync layer can schedule them against the observer client's
 playback (gate G5).
 
+**Stream start (seen November 2026, current live-events image).** Each stream opens with a bare `tick_end` at tick 0, game time 0,
+wherever the match is. Then the first tick or two carry raw `tick / 64` as their game time (24:04 on a match whose clock read 22:00),
+and only then the real clock. `StreamStartFix` (`frames.ts`) passes the tick-0 marker on without its tick and time, holds those first
+ticks, and times them back from the first real clock. It does this again at each reconnect. Without it the director froze on
+the raw time for minutes, and replays counted from 0:00.
+
 **World model** (`frames.ts`). Uses only fields the stream provides; anything missing stays null:
 
 | Signal | Source |
@@ -266,7 +272,10 @@ root (or run `npm run observer -- start`). It installs dependencies on the first
    run. While it waits, it reads the new game session's log and stops waiting with the reason when Steam didn't pass the option,
    when the game printed a line about its network console, or when the game loaded a map without opening the console.
    **Gate G3, first real try (November 2026, one PC):** Deadlock started through Steam with `-netconport 2121` loaded but never
-   opened the port. That launch had no `-condebug`, so its log couldn't say why. Until the console opens, only the dry run works.
+   opened the port. That launch had no `-condebug`, so its log couldn't say why. **Second try (same PC, later that month):**
+   started with `-netconport 2121 -condebug` and `-vconsole -vconport 29000`, the game spectated a lobby match while listening
+   on neither port (only on one other local port), and its log had no line about either console. Until a console opens, only the
+   dry run works.
 3. **The match.** Two ways:
    - **Follow this PC's client** (the default): spectate a match in the Deadlock client and the spectator starts for it, stops when
      the client leaves the match, and starts again for the next one. It needs the game started with `-condebug` (below).
@@ -283,26 +292,30 @@ typed during a run (`:offset`, `:target`) is saved there for next time. `DEADLOC
 The launcher reads `game/citadel/console.log` in Deadlock's folder, which the game writes only when started with `-condebug` and
 starts afresh at each launch. It only reads the file, opening it for each read (once a second). It prints what the client is
 doing whenever that changes: Deadlock isn't running; running without its log (restart it with `-condebug`); in the menu or
-hideout; joining match N; watching match N (the spectator starts); playing match N (it waits until the client leaves). When the
-telemetry of a match ends, or the spectator refused it, it isn't started again for that match. Ctrl+C or `:quit` ends it.
+hideout; joining match N; in match N, joined through a lobby or matchmaking (the spectator starts, and the roster check below
+decides); watching match N, loaded another way (the spectator starts). When the telemetry of a match ends, or the spectator
+refused it, it isn't started again for that match. Ctrl+C or `:quit` ends it.
 
-It uses these lines, read from a real log of a played match: the launch options (`[CommandLine]`), the match server ticket
-(`Received Steam datagram ticket … match_id=N`), `CCitadel_PlayController::OnMatchFormed` (logged when this account plays) and
-the map (`[Client] Map:`; the hideout or `<empty>` mean out of a match). **Unverified:** what a *spectated* match writes. If its
-ticket line has no match ID, the launcher says it can't tell which match, and you use "Type a match ID" instead.
+It uses these lines, read from two real logs (November 2026): a match played, and a private lobby's match watched from its
+spectator slot. The lines are the launch options (`[CommandLine]`), the match server ticket
+(`Received Steam datagram ticket … match_id=N`), `CCitadel_PlayController::OnMatchFormed`, and the map (`[Client] Map:`; the
+hideout or `<empty>` mean out of a match). Both logs had the ticket and `OnMatchFormed`, so `OnMatchFormed` says the client joined
+through a lobby or matchmaking, not that it plays. **Unverified:** what a match watched another way (the Watch tab, `playcast`)
+writes. If the log has no match ID, the launcher says it can't tell which match, and you use "Type a match ID" instead.
 
 ### Never for a match this PC plays in
 
 The spectator's terminal shows telemetry ahead of the picture, so it must never run for a match that someone on this PC plays in.
 Two checks:
 
-- **The game's log** (when following the client): a match this account plays (`OnMatchFormed`) is never started, and a running
-  spectator stops if it appears. **Unverified** that it appears only for a match the account plays; the roster check covers it.
+- **The game's log** (when following the client) can't tell a lobby's players from its spectators: both get `OnMatchFormed`. For
+  such a match the launcher starts the spectator only if it found this PC's Steam accounts, so the roster check can decide.
+  Otherwise it says so and doesn't start.
 - **The roster** (every run, launcher or `spectate`): the Steam accounts that have signed in on this PC (Steam's
   `config/loginusers.vdf`) are compared with the match's players in telemetry, by `steam_id`, or by Steam name when telemetry has
-  no ID. Until two game seconds of roster have shown none of them, the spectator holds (`roster`): it shows and sends nothing, and
-  the keyboard only answers `:status`, `:help` and `:quit`. If one of them is a player, even one who joins later, it stops at once,
-  says who, and shows no summary. **Unverified:** the form telemetry gives `steam_id` in; a 64-bit ID and a 32-bit account ID, as
+  no ID. Until two game seconds of roster have shown none of them, the spectator holds (`roster`): it shows and sends nothing, it
+  doesn't connect to the game's console, and the keyboard only answers `:status`, `:help` and `:quit`. If one of them is a player,
+  even one who joins later, it stops at once, says who, and shows no summary. A lobby's spectator slots (team 1) pass the check. **Unverified:** the form telemetry gives `steam_id` in; a 64-bit ID and a 32-bit account ID, as
   text or a number, are all accepted.
 
 If the PC's Steam accounts can't be found, it says that nothing checks this. Either way the rule under Safety stands.
@@ -393,11 +406,17 @@ screen. With Enter marks it held until the first mark, then covered the next kil
 `observer.follow.test.ts` covers the log reader, following the client, the roster check and why the console didn't open, with
 made-up log lines in the real format. `observer.cmd` in follow mode ran against a fake game log and the fake observer PC: it started
 the spectator for a spectated match, stopped it when the client left, never started it for a match the PC played, started it for
-the next spectated match, and the keyboard answered only with the hold during the roster check. On a real PC it found Deadlock and
-both Steam accounts through Steam, and read the log of a match played there as playing.
+the next spectated match, and the keyboard answered only with the hold during the roster check. A test with a fake console checks
+that the spectator never connects to it while the roster check holds, or at all when this PC plays.
 
-**None of it has driven a real Deadlock client yet.** On the one PC tried, the console didn't open (G3, step 2 above); G4 and G5
-are open.
+On a real PC (November 2026) it found Deadlock and both Steam accounts through Steam. It read the logs of a played match and of a
+private lobby match watched from a spectator slot. In that lobby match, a dry run (typed match ID) passed the roster check from
+the spectator slot and cut 4 times in its first minute. A replay of the last 14.5 minutes of the same match (28:54 to the end at
+43:24) made 62 switches (4.3 a minute, a median 15 s on each player) and had 29 of 32 kills in shot. Follow mode was started on
+that PC as the match ended, so it hasn't followed a whole real match yet.
+
+**None of it has driven a real Deadlock client yet.** On the one PC tried, the console didn't open, twice (G3, step 2 above); G4
+and G5 are open.
 
 ---
 
@@ -405,8 +424,8 @@ are open.
 
 | Piece | Depends on |
 |---|---|
-| A run of `spectate` against a real client | G3 (netcon; it didn't open on the first PC tried), G4 (slot numbering), G5 (picture delay) |
-| Following the client on a real spectated match | What the game's log writes when spectating (unverified) |
+| A run of `spectate` against a real client | G3 (no console opened on the one PC tried, twice), G4 (slot numbering), G5 (picture delay) |
+| Following the client through a whole real match | A run on a lobby match (its log is known); other ways of watching are unverified |
 | Decision log in the database | Nothing |
 | Shot kinds as commands (POV/chase/overhead) | The matching console commands are unverified |
 | Joining a match automatically with a bot account | Steam and game coordinator automation; not planned |

@@ -2,6 +2,7 @@ import type { LiveListener } from '../live/ingestor.js';
 import type { Hub } from '../realtime/hub.js';
 import { NullController, plannedCommands, type CameraController } from './camera.js';
 import type { Decision, DirectorCommand, Mode, Why } from './director.js';
+import { StreamStartFix } from './frames.js';
 import type { ReplayMetrics } from './metrics.js';
 import type { DirectorConfig } from './profiles.js';
 import { clock, explainEngagement, heroName } from './replay.js';
@@ -89,7 +90,7 @@ export interface ObserverServiceOptions {
 }
 
 interface Session {
-  matchId: string; simulated: boolean; run: ShadowRun; camera: CameraController;
+  matchId: string; simulated: boolean; run: ShadowRun; streamFix: StreamStartFix; camera: CameraController;
   startedAt: number; endedAt: number | null; completed: boolean; lastPublish: number; pending: number;
 }
 
@@ -114,7 +115,7 @@ export class ObserverService implements LiveListener {
     // A match tracked again (e.g. resumed after a restart) starts a fresh run: there is no director history to restore.
     const run = new ShadowRun(this.opts.profile, { maxLog: this.opts.maxLog ?? 500 });
     this.sessions.set(matchId, {
-      matchId, simulated: info.simulated, run, camera: new NullController(run.slotOf),
+      matchId, simulated: info.simulated, run, streamFix: new StreamStartFix(), camera: new NullController(run.slotOf),
       startedAt: this.now(), endedAt: null, completed: false, lastPublish: 0, pending: 0,
     });
     this.opts.log?.(`[observer] ${matchId} shadow director started (profile ${this.opts.profile.name}${this.opts.profile.untuned ? ', untuned' : ''})`);
@@ -124,13 +125,16 @@ export class ObserverService implements LiveListener {
   event(matchId: string, name: string, data: Record<string, unknown>, receiptMs: number) {
     const s = this.sessions.get(matchId);
     if (!s || s.endedAt !== null) return;
-    const d = s.run.event(name, data, receiptMs);
-    if (d) this.decided(s, d);
+    for (const [n, dt, r] of s.streamFix.push(name, data, receiptMs)) {
+      const d = s.run.event(n, dt, r ?? receiptMs);
+      if (d) this.decided(s, d);
+    }
   }
 
   stop(matchId: string, info: { completed: boolean }) {
     const s = this.sessions.get(matchId);
     if (!s || s.endedAt !== null) return;
+    for (const [n, dt, r] of s.streamFix.flush()) s.run.event(n, dt, r);
     const d = s.run.finish();
     if (d) this.decided(s, d, false);
     s.endedAt = this.now(); s.completed = info.completed;

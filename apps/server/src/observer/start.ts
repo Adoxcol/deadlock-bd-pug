@@ -19,7 +19,11 @@ import { consoleLogPath, findDeadlock, pcAccounts, type PcAccounts, type SteamRe
  * runs it on a double-click.
  */
 export const DEADLOCK_STEAM_APP_ID = 1422450;
-export const LIVE_EVENTS_IMAGE = 'ghcr.io/deadlock-api/deadlock-live-events:latest';
+/**
+ * Built from deadlock-api's monorepo (`live-events/`) on each push to master. The older `ghcr.io/deadlock-api/deadlock-live-events`
+ * image stopped updating in March 2026 and can't parse current broadcasts ("unknown char", no entity events; seen November 2026).
+ */
+export const LIVE_EVENTS_IMAGE = 'ghcr.io/deadlock-api/deadlock-api/live-events:latest';
 const DOCKER_DESKTOP = 'C:\\Program Files\\Docker\\Docker\\Docker Desktop.exe';
 
 export interface ObserverSettings {
@@ -331,7 +335,7 @@ export async function runStart(o: StartOptions): Promise<number> {
       s.lastMatch = matchId; saveSettings(o.settingsPath, s);
       // The client already shows the match (someone spectated it), so no playcast.
       return o.spectate(options({ matchId }, false, signal));
-    });
+    }, thisPc.ids.length > 0 || thisPc.names.length > 0);
   }
   await o.spectate(options(m!, !dry && s.watch === 'playcast', o.signal));
   return 0;
@@ -341,11 +345,14 @@ const hhmmss = () => new Date().toTimeString().slice(0, 8);
 
 /**
  * Starts the spectator for each match the client on this PC spectates, and stops it when the client leaves that match.
- * Never for a match this PC plays (the log's `OnMatchFormed`, and the spectator's own roster check). Returns at Ctrl+C or :quit.
+ * The log can't tell a lobby's spectator from its players (both get `OnMatchFormed`), so for such a match it starts only
+ * when `rosterCheck` (this PC's Steam accounts are known): the spectator then does nothing until the match roster shows
+ * none of them plays, and stops if one does. Returns at Ctrl+C or :quit.
  */
 export async function followClient(
   game: GameWatch, d: StartDeps, signal: AbortSignal | undefined,
   run: (matchId: string, signal: AbortSignal) => Promise<Partial<SpectateResult> | void>,
+  rosterCheck: boolean,
 ): Promise<number> {
   d.log('Following the client on this PC: spectate a match in Deadlock and the spectator starts; it stops when the client');
   d.log('leaves the match. Ctrl+C quits.');
@@ -355,18 +362,23 @@ export async function followClient(
     if (polls++ % 5 === 0) running = d.gameRunning();
     const sit = situation(st, running, game.tail.problem);
     const key = JSON.stringify(sit);
-    if (key !== said) { said = key; d.log(`${hhmmss()}  ${describeSituation(sit)}`); }
+    if (key !== said) {
+      said = key; d.log(`${hhmmss()}  ${describeSituation(sit)}`);
+      if (sit.kind === 'formed' && sit.matchId && sit.matchId !== done && !rosterCheck) {
+        d.log('          This PC\'s Steam accounts weren\'t found, so nothing could check that it doesn\'t play this match: not starting.');
+      }
+    }
     if (!('matchId' in sit) || sit.matchId !== done) done = null;
-    if (sit.kind === 'watching' && sit.matchId && sit.matchId !== done) {
+    if ((sit.kind === 'watching' || (sit.kind === 'formed' && rosterCheck)) && sit.matchId && sit.matchId !== done) {
       const matchId: string = sit.matchId;
       const ac = new AbortController();
       const outer = () => ac.abort();
       signal?.addEventListener('abort', outer, { once: true });
       let left = false;
       const watcher = setInterval(() => {
-        void game.poll().then((g) => { if (!g.inMatch || g.matchId !== matchId || g.playing) { left = true; ac.abort(); } });
+        void game.poll().then((g) => { if (!g.inMatch || g.matchId !== matchId || (g.formed && !rosterCheck)) { left = true; ac.abort(); } });
       }, 1000);
-      d.log(`${hhmmss()}  Starting the spectator for match ${matchId}.\n`);
+      d.log(`${hhmmss()}  Starting the spectator for match ${matchId}.${sit.kind === 'formed' ? ' It checks the match roster first and does nothing unless it shows this PC isn\'t playing.' : ''}\n`);
       let r: Partial<SpectateResult> | void;
       try { r = await run(matchId, ac.signal); } finally { clearInterval(watcher); signal?.removeEventListener('abort', outer); }
       const by = r?.stoppedBy ?? 'stream';

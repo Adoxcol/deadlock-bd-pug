@@ -446,7 +446,15 @@ G3, G4 and G7 can be tried today on public Watch-tab matches and replays. Only G
 
 **G3, first try (November 2026, one PC):** Deadlock started through Steam with `-netconport 2121` loaded, but nothing ever listened
 on the port. That launch had no `-condebug`, so the log gave no reason. The launcher now adds `-condebug` and reads the log for one
-([OBSERVER.md](OBSERVER.md) §7). Not a final answer yet: `-vconport` and the keybind fallback remain.
+([OBSERVER.md](OBSERVER.md) §7). **Second try (same PC):** with `-netconport 2121 -condebug -vconsole -vconport 29000`, the game
+listened on neither port while spectating a lobby match, and its log had no line about either console. Not a final answer for every
+setup, but the keybind fallback is now the likely route.
+
+**G1, partly answered (November 2026):** a private lobby made in the game client (not by a bot, visibility not checked) was
+broadcast. deadlock-api's `/live/url` returned its broadcast, and live-events (the current image, see
+[API_FEASIBILITY.md](API_FEASIBILITY.md)) streamed it to the end: 4.19 million events over 14.5 minutes, with hero positions and
+32 kills. **G6** for that match: no `combat_log_entry` at all (kills came as `hero_killed`). A client in the lobby's spectator slot
+logs the same match ticket and `OnMatchFormed` as a player, so the observer's roster check (not the log) tells them apart.
 
 **Test kit:** [OBSERVER_TEST_KIT.md](OBSERVER_TEST_KIT.md) (`npm run observer -- record | probe | analyze`). The director core that
 the recordings feed is in [OBSERVER.md](OBSERVER.md) (`npm run observer -- replay`, shadow mode, untuned until real recordings exist).

@@ -89,6 +89,66 @@ const num = (v: unknown): number | null => (typeof v === 'number' && Number.isFi
 const vec3 = (v: unknown): [number, number, number] | null =>
   (Array.isArray(v) && v.length >= 3 && v.slice(0, 3).every((x) => typeof x === 'number' && Number.isFinite(x)) ? [v[0], v[1], v[2]] as [number, number, number] : null);
 
+export type Payload = [name: string, data: Record<string, unknown>, receiptMs: number | undefined];
+
+const MARKER_FIELDS = new Set(['event_type', 'tick', 'game_time']);
+/** A payload at tick 0 with nothing but its type, tick and time. One that carries game data (an entity's) is kept as it is. */
+const isStreamMarker = (d: Record<string, unknown>) => Object.keys(d).every((k) => MARKER_FIELDS.has(k));
+const untimed = (d: Record<string, unknown>) => Object.fromEntries(Object.entries(d).filter(([k]) => k !== 'tick' && k !== 'game_time'));
+
+/**
+ * live-events stamps the first ticks of each stream (from the full frame it starts with) with raw `tick / 64` as their game
+ * time, before it has read the game's start time and pauses, then sends the real clock. Seen November 2026 on a match
+ * joined 24 minutes in: 24:04 on the first one or two ticks, then 22:00 (the match had 52 s before its start and 71 s of
+ * pauses). Code that keeps the newest game time would stay on the bad value for minutes, freezing the director.
+ *
+ * This holds a stream's first ticks (a payload at tick 0 starts a stream) while they carry the first tick's raw time. When
+ * a tick brings an earlier time, each held payload gets that time less the ticks between. Otherwise they pass unchanged.
+ *
+ * Each stream opens with a bare `tick_end` at tick 0, game time 0 (all three recordings of November 2026), wherever the
+ * match is. It marks the stream's start, not a game moment, so it's passed on without its tick and time: otherwise the
+ * director stepped at 0:00 and a replay counted from there (a match joined at 28:54 showed 29 minutes suspended).
+ */
+export class StreamStartFix {
+  private held: Array<{ p: Payload; tick: number }> = [];
+  private raw: number | null = null;
+  private armed = true;
+
+  /** Feeds one payload; returns the payloads to process now, in order. */
+  push(name: string, data: Record<string, unknown>, receiptMs?: number): Payload[] {
+    const p: Payload = [name, data, receiptMs];
+    const tick = num(data.tick); const gt = num(data.game_time);
+    if (tick === 0) {
+      const out = this.flush(); this.armed = true;
+      out.push(isStreamMarker(data) ? [name, untimed(data), receiptMs] : p);
+      return out;
+    }
+    if (!this.armed) return [p];
+    const last = this.held[this.held.length - 1]?.tick ?? null;
+    if (last === null) {
+      if (tick === null || gt === null) return [p];
+      // Only a raw stamp is held; anything else is a real clock.
+      if (Math.abs(gt - tick / TICKS_PER_SECOND) >= 0.01) { this.armed = false; return [p]; }
+      this.raw = gt; this.held.push({ p, tick }); return [];
+    }
+    const first = this.held[0]!.tick;
+    if (tick === null || tick <= last || ((gt === null || Math.abs(gt - this.raw!) < 0.01) && tick - first < 2 * TICKS_PER_SECOND)) {
+      this.held.push({ p, tick: tick ?? last }); return [];
+    }
+    const out = this.flush(gt !== null && gt < this.raw! - 1 ? { tick, time: gt } : null);
+    out.push(p);
+    return out;
+  }
+
+  /** Releases what is held (the stream ended, or the real clock came), timed back from `real` when given. */
+  flush(real: { tick: number; time: number } | null = null): Payload[] {
+    const out = this.held.map(({ p: [n, d, r], tick }): Payload =>
+      [n, real && num(d.game_time) !== null ? { ...d, game_time: real.time - (real.tick - tick) / TICKS_PER_SECOND } : d, r]);
+    this.held = []; this.raw = null; this.armed = false;
+    return out;
+  }
+}
+
 export class WorldModel {
   /** Game seconds of the newest event, null before any timed event. */
   time: number | null = null;

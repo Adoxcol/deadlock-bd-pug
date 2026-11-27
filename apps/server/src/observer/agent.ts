@@ -1,6 +1,7 @@
 import { PLAYCAST_TICK_RE } from './analyze.js';
 import { targetCommand, type Targeting } from './camera.js';
 import type { Decision, DirectorCommand } from './director.js';
+import { StreamStartFix } from './frames.js';
 import type { DirectorConfig } from './profiles.js';
 import { ShadowRun, type RosterEntry } from './run.js';
 import { PlaybackClock } from './sync.js';
@@ -64,6 +65,7 @@ export class SpectatorAgent {
   private broke: string | null = null;
   private refused: string | null = null;
   private lastSentAt = -Infinity;
+  private streamFix = new StreamStartFix();
 
   constructor(private o: AgentOptions) {
     this.run = new ShadowRun(o.profile, { maxLog: 500 });
@@ -75,6 +77,10 @@ export class SpectatorAgent {
 
   /** One live-events payload, received at `at`. */
   event(name: string, data: Record<string, unknown>, at = this.now()) {
+    for (const [n, d, r] of this.streamFix.push(name, data, at)) this.apply(n, d, r ?? at);
+  }
+
+  private apply(name: string, data: Record<string, unknown>, at: number) {
     if (!name.startsWith('_')) {
       const tick = typeof data.tick === 'number' ? data.tick : null;
       const gt = typeof data.game_time === 'number' ? data.game_time : null;
