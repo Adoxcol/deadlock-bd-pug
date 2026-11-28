@@ -1,4 +1,4 @@
-import { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import net, { type AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -202,6 +202,52 @@ describe('spectate: never for a match this PC plays in', () => {
     } finally { server.close(); }
   }, 10_000);
 
+  it('a dry run puts each cut in observer_cut.cfg for the cut key, and leaves no cut behind', async () => {
+    // The same synthetic match from a fake live-events that stays open; the cut file is in a temporary folder.
+    const sse = syntheticRecording().filter((l) => !l.e.startsWith('_') && l.e !== 'end').map((l) => `event: ${l.e}\ndata: ${JSON.stringify(l.d)}\n\n`).join('');
+    const fetchImpl = (async (_url: string, init?: RequestInit) => new Response(new ReadableStream({
+      start(c) { c.enqueue(new TextEncoder().encode(sse)); init?.signal?.addEventListener('abort', () => c.close(), { once: true }); },
+    }), { status: 200 })) as typeof fetch;
+    const cutCfg = join(tempDir(), 'observer_cut.cfg');
+    const read = () => readFileSync(cutCfg, 'utf8');
+    const dry = (ids: string[], o: { signal?: AbortSignal; input?: PassThrough; log?: (l: string) => void; onTargeting?: SpectateOptions['onTargeting']; picture?: SpectateOptions['picture']; leadSec?: number | null } = {}) => runSpectate({
+      stream: { broadcastUrl: 'https://a.steamcontent.com/tv/1', liveEventsUrl: 'http://le', apiUrl: 'https://api.test', outDir: tempDir(), syncPoll: false, maxReconnects: 0, fetchImpl },
+      host: '127.0.0.1', port: null, allowRemote: false, profile: DEFAULT_PROFILE, targeting: { by: 'topbar', offset: 0 }, leadSec: o.leadSec === undefined ? 0 : o.leadSec, anticipationSec: 1.5,
+      playcast: false, picture: o.picture, tvDebug: true, signal: o.signal, input: o.input ?? new PassThrough(), log: o.log ?? (() => {}), onTargeting: o.onTargeting,
+      thisPc: { ids, names: [] }, cutCfg,
+    });
+
+    // This PC plays (Cy, team 3): no cut is ever written.
+    expect(await dry(['76561198000000003'])).toMatchObject({ stoppedBy: 'refused', sent: 0 });
+    expect(read()).toMatch(/no cut yet/);
+
+    const ac = new AbortController(); const input = new PassThrough(); const lines: string[] = []; const kept: unknown[] = [];
+    const run = dry(['76561198000000099'], { signal: ac.signal, input, log: (l) => lines.push(l), onTargeting: (t) => { kept.push(t); } });
+    await vi.waitFor(() => expect(read()).toMatch(/^citadel_spectate_topbar_player \d+$/m), { timeout: 5000 });
+    expect(lines.some((l) => /DRY RUN, not sent: citadel_spectate_topbar_player (\d+) {3}→ press numpad \+ \(or numpad /.test(l))).toBe(true);
+    // An offset keeps the top bar targeting; :target switches it.
+    input.write(':offset 1\n:target slot\n:offset -1\n:target topbar\n');
+    await vi.waitFor(() => expect(kept).toEqual([
+      { by: 'topbar', offset: 1 }, { by: 'slot', offset: 1 }, { by: 'slot', offset: -1 }, { by: 'topbar', offset: -1 },
+    ]));
+    ac.abort();
+    expect(await run).toMatchObject({ stoppedBy: 'signal' });
+    expect(read()).toMatch(/no cut yet/);
+
+    // Watched from a lobby spectator slot (the dry run's own assumed delay): every cut is held, so the cut key has
+    // nothing to cut to, until the operator says the picture is the broadcast.
+    const ac2 = new AbortController(); const input2 = new PassThrough(); const lines2: string[] = [];
+    const held = dry(['76561198000000099'], { signal: ac2.signal, input: input2, log: (l) => lines2.push(l), picture: 'lobby', leadSec: null });
+    await vi.waitFor(() => expect(lines2.some((l) => /HOLDING \(late\): this client watches from a lobby spectator slot/.test(l))).toBe(true), { timeout: 5000 });
+    expect(lines2.join('\n')).toMatch(/Picture delay: assumed 0 s \(dry run[\s\S]*Picture: a lobby spectator slot\. Cuts are held/);
+    expect(lines2.some((l) => /DRY RUN, not sent/.test(l))).toBe(false);
+    expect(read()).toMatch(/no cut yet/);
+    input2.write(':watch broadcast\n');
+    await vi.waitFor(() => expect(read()).toMatch(/^citadel_spectate_topbar_player \d+$/m), { timeout: 5000 });
+    ac2.abort();
+    await held;
+  }, 15_000);
+
   it("the agent's gate holds every command, an operator take included", () => {
     const sent: string[] = [];
     const link: AgentLink = { verified: true, send: (c) => { sent.push(c); return true; } };
@@ -265,9 +311,9 @@ describe('launcher: following the client', () => {
     const path = join(tempDir(), 'console.log');
     write(path, L.launch(), L.hideout());
     const f = fakeDeps();
-    const runs: string[] = [];
-    const follow = followClient(new GameWatch(path), f.deps, undefined, async (matchId, signal): Promise<Partial<SpectateResult>> => {
-      runs.push(matchId);
+    const runs: string[] = []; const kinds: string[] = [];
+    const follow = followClient(new GameWatch(path), f.deps, undefined, async (matchId, signal, kind): Promise<Partial<SpectateResult>> => {
+      runs.push(matchId); kinds.push(kind);
       if (matchId === '333') return { stoppedBy: 'operator' };
       if (matchId === '222') return run222;
       if (matchId === '111') setTimeout(() => append(path, L.leave(), L.ticket('222'), L.formed(), L.matchMap()), 20);
@@ -281,7 +327,7 @@ describe('launcher: following the client', () => {
     append(path, L.leave(), L.ticket('333'), L.matchMap());
     expect(await follow).toBe(0);
     expect(f.text()).toMatch(/The client left match 111/);
-    return { runs, text: f.text() };
+    return { runs, kinds, text: f.text() };
   };
 
   it('starts for each match the client watches and stops when it leaves; a lobby match only with the roster check', async () => {
@@ -291,6 +337,8 @@ describe('launcher: following the client', () => {
     // With this PC's accounts known it starts, and the roster check finds a player: not started again for that match.
     const withCheck = await followThree(true, { stoppedBy: 'refused' });
     expect(withCheck.runs).toEqual(['111', '222', '333']);
+    // 222 was joined through a lobby (a spectator slot, so runStart holds its cuts); the others were loaded.
+    expect(withCheck.kinds).toEqual(['watching', 'formed', 'watching']);
     expect(withCheck.text).toMatch(/Starting the spectator for match 222\. It checks the match roster first/);
   }, 10_000);
 
@@ -315,6 +363,7 @@ describe('launcher: following the client', () => {
     expect(f.text()).toMatch(/The client is watching match 41234567/);
     const o = got as unknown as SpectateOptions;
     expect(o.stream.matchId).toBe('41234567');
-    expect(o).toMatchObject({ playcast: false, port: 2121, thisPc: { ids: ['76561198000000042'], names: ['Watcher'] } });
+    // Loaded without a lobby, the client is taken to watch the broadcast.
+    expect(o).toMatchObject({ playcast: false, picture: 'broadcast', port: 2121, thisPc: { ids: ['76561198000000042'], names: ['Watcher'] } });
   });
 });

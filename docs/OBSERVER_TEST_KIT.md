@@ -133,7 +133,7 @@ Repeat in a second match to check that the lead doesn't drift between matches.
 | G1 | `record` printed a broadcast URL for the custom match, and the report shows events, all players and kills | No live auto-direction for private lobbies (feasibility §8, §15) |
 | G2 | The observer client played the `playcast` URL | Observer has to use a lobby slot (Path B, feasibility §5) |
 | G3 | `echo probe-ok` came back through netcon and `spec_player` changed the view | Keybind/cfg fallback (§6) |
-| G4 | Each `spec_player n` showed the player with `player_slot` n (or consistently n±1) in the report's slot table | Use `spec_player <name>` if names work |
+| G4 | Each `citadel_spectate_topbar_player n` (numpad n, §6) showed the player with `player_slot` n (or consistently n±1); for `:target slot`, the same for each `spec_player n` | Use `spec_player <name>` if names work |
 | G5 | Lead median > 0 s, p10 > 0 s, and drift close to 0 s/min | Telemetry can't drive this client in time; reconsider the sync design |
 | G6 | `combat_log_entry` count > 0 | Ability-use and Rejuvenator features stay 🔬 |
 | G7 | The camera moved on its own with `spec_autodirector 1` | No built-in baseline to compare against |
@@ -168,21 +168,48 @@ to tune it. To let the director drive the observer client's camera, double-click
 
 ## 6. Keybind fallback (if netcon doesn't work)
 
-Put this in `game\citadel\cfg\observer.cfg` under the Deadlock folder, then type `exec observer` in the console. The numbers assume
-`spec_player` takes the slot from the report; adjust after G4.
+Deadlock opened no netcon port in two tries (gate G3), so the camera can't be moved from the spectator yet. Public reports
+(November 2026) explain why: in the retail build, netcon, VConsole2 (`-vconport`) and `-concommandpipe` all open only with
+`-insecure` (`-tools` crashes at start). `-insecure` turns VAC off, and Deadlock tells an insecure client to restart before it
+joins a secure server, so such an observer very probably can't take a lobby's spectator slot. Nobody has reported trying that.
+The fallback: run the spectator as a dry run, which prints each cut, and make the cut with one numpad key.
 
-```
-bind "KP_1" "spec_player 1"
-bind "KP_2" "spec_player 2"
-bind "KP_3" "spec_player 3"
-bind "KP_4" "spec_player 4"
-bind "KP_5" "spec_player 5"
-bind "KP_6" "spec_player 6"
-bind "KP_7" "spec_player 7"
-bind "KP_8" "spec_player 8"
-bind "KP_9" "spec_player 9"
-bind "KP_0" "spec_autodirector 1"
-```
+1. Write the binds into Deadlock's cfg folder (`game/citadel/cfg`, found through Steam). `observer start` offers this when you
+   choose the dry run; or run it yourself:
+
+   ```
+   npm run observer -- keybinds            (shows the keys and whether the files are there)
+   npm run observer -- keybinds --write    (writes observer.cfg, observer_off.cfg and observer_cut.cfg)
+   ```
+
+   It never replaces a cfg of the same name that it didn't write, unless you add `--force`.
+2. In the game's console (F7 here), type `exec observer` once. The binds stay in your key settings, which Steam Cloud syncs,
+   until you type `exec observer_off`.
+3. Start the spectator as a dry run (`observer start`, "Go on without the game"), and say where you watch: the broadcast
+   (the Watch tab, or `playcast` in the console) or a lobby spectator slot. Each cut prints like
+   `DRY RUN, not sent: citadel_spectate_topbar_player 7   → press numpad + (or numpad 7)`.
+   - Watch through the broadcast. A lobby spectator slot runs ahead of the broadcast the telemetry comes from (about 33 s
+     ahead of its newest tick on the one match measured), so each cut would come after the action: the spectator holds them
+     all (`HOLDING (late)`) and says why. It also holds while the telemetry is behind where the broadcast starts a viewer,
+     with the gap in seconds, until live-events catches up. `:status` shows the gap.
+   - **numpad +** runs `exec observer_cut`. The dry run rewrites `observer_cut.cfg` with each cut, so the same key always
+     makes the director's latest cut, and works with `:target slot` and `:target name` too. It's reset to "no cut yet" when
+     a run starts and ends, and while the spectator holds, so it never holds a cut from another match, from a match this PC
+     plays in, or one that would come late.
+   - The top bar keys: numpad 1–9 are the top bar's heroes 1–9 (left to right), numpad 0 is 10, numpad . is 11 and
+     numpad Enter is 12 (`citadel_spectate_topbar_player n`, the command the game's own spectator keys use).
+4. **G4 with the keys:** type `:roster` in the spectator to list each hero's `player_slot`, press numpad 1 to Enter in the
+   game, and note who each shows. Numpad n showing slot n means the default is right; always one off means `:offset 1` or
+   `:offset -1`; no pattern means `:target slot` or `:target name`, with numpad + for every cut.
+
+The key names (`KP_1` … `KP_9`, `KP_0`, `KP_ENTER`, `KP_PLUS`, `KP_DEL`/`KP_DECIMAL`) are the ones in Deadlock's own
+`inputsystem.dll`. CS:GO's `KP_END`-style names aren't there. Deadlock's default binds leave the numpad free.
+Unverified until tried in the game: that `exec` reads `observer_cut.cfg` again on each press (one community tool,
+gustavijavi/deadlock-director, reports that it does), and which of `KP_DEL`/`KP_DECIMAL` is the numpad's "." (both are bound).
+
+A program could press numpad + itself (Windows `SendInput`, with the game window in front). That isn't built: Steam's
+Subscriber Agreement (section 4.C, "Automation") bans scripts, bots and macros used with Steam content, and Valve has said
+nothing about spectator tools either way. It's a decision for whoever owns the observer account, not a default.
 
 The probe in `--tail` mode still records marks and Enter presses with timestamps, so timing measurements work without netcon.
 

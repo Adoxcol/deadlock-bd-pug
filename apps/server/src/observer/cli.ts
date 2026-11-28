@@ -4,13 +4,15 @@ import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { readRecording, type ReadStats } from '../live/recording.js';
 import { analyzeLines, formatAnalysis, parseAnchor, parseProbeLog, type Anchor } from './analyze.js';
+import { installKeybinds, keybindsReady, keybindsStatus, keyTable } from './keybinds.js';
 import { runProbe } from './probe.js';
 import { DEFAULT_PROFILE, loadProfile } from './profiles.js';
-import { runRecord } from './record.js';
+import { formatFetchTest, liveEventsSpeed, newestRecording, readRecordingInfo, runFetchTest, type LiveEventsSpeed, type RecordingInfo } from './fetchtest.js';
+import { isBroadcastHost, lookupBroadcastUrl, runRecord } from './record.js';
 import { formatReplay, replayRecording } from './replay.js';
 import { runSpectate } from './spectate.js';
 import { runStart, systemDeps, systemSteamReader } from './start.js';
-import { pcAccounts } from './steam.js';
+import { findDeadlock, pcAccounts } from './steam.js';
 
 /**
  * Smart Observer tools. Run from the repo root (or double-click observer.cmd for `start`):
@@ -20,6 +22,8 @@ import { pcAccounts } from './steam.js';
  *   npm run observer -- analyze recordings/<file>.ndjson.gz --probe recordings/<probe>.ndjson
  *   npm run observer -- replay  recordings/<file>.ndjson.gz
  *   npm run observer -- spectate --match <deadlock match id> --port 2121
+ *   npm run observer -- keybinds --write
+ *   npm run observer -- fetchtest
  * See docs/OBSERVER_TEST_KIT.md and docs/OBSERVER.md.
  */
 const HELP = `Smart Observer tools. See docs/OBSERVER_TEST_KIT.md (Phase 0) and docs/OBSERVER.md (director).
@@ -53,12 +57,31 @@ const HELP = `Smart Observer tools. See docs/OBSERVER_TEST_KIT.md (Phase 0) and 
 
   spectate --match <id> | --broadcast-url <url>   --port <netcon port> (omit for a dry run)
           [--live-events <url>] [--api <url>] [--host 127.0.0.1] [--allow-remote]
-          [--target slot|name] [--slot-offset <n>] [--lead <sec>] [--anticipation <sec>]
-          [--playcast] [--no-tv-debug] [--profile <profile.json>] [--out <dir>] [--label <name>]
+          [--target topbar|slot|name] [--slot-offset <n>] [--lead <sec>] [--anticipation <sec>]
+          [--playcast] [--watch broadcast|lobby] [--no-tv-debug] [--profile <profile.json>] [--out <dir>] [--label <name>]
       The standalone spectator: runs the director on live telemetry and moves the observer
-      client's camera with spec_player over netcon, timed to the client's picture. Needs only
+      client's camera over netcon (citadel_spectate_topbar_player <n> by default; --target slot
+      sends spec_player <slot>, --target name spec_player "<name>"), timed to the client's picture. Needs only
       live-events and the client (no PUG server). Saves the telemetry and a console log.
-      Keys inside: Enter when a kill appears on screen, :pause, :resume, :take, :help.`;
+      --watch says where the picture comes from (--playcast means broadcast). Cuts are held while
+      telemetry trails it: always for a lobby spectator slot, which runs ahead of the broadcast.
+      Keys inside: Enter when a kill appears on screen, :pause, :resume, :take, :help.
+
+  keybinds [--write] [--force] [--deadlock-dir <folder>]
+      The fallback when the game's console takes no commands: prints which numpad key cuts to which
+      top bar place. --write puts observer.cfg, observer_off.cfg and observer_cut.cfg in Deadlock's cfg
+      folder (found through Steam). Type "exec observer" in the game's console once; a dry run then
+      rewrites observer_cut.cfg with each cut, and numpad + makes it (or press the slot's key it
+      prints). "exec observer_off" removes the binds. --force replaces cfg files of the same names
+      that this tool didn't write.
+
+  fetchtest [--broadcast-url <url> | --match <id> | --recording <file>] [--out <dir>]
+          [--count <n>] [--parallel <n>] [--rounds <n>] [--no-reconnect] [--api <url>]
+      Run it while the spectator runs (observer-fetchtest.cmd at the repo root does). Times
+      downloads of the live broadcast's fragments from this PC, one at a time (as live-events
+      does) and several at once, compares them with how fast live-events got them (from the
+      newest recording in --out, default recordings), and says what keeps telemetry behind.
+      With no address it takes the broadcast from that recording. About a minute or two.`;
 
 const base = process.env.INIT_CWD ?? process.cwd();
 const userPath = (p: string) => resolve(base, p);
@@ -163,20 +186,23 @@ async function spectate(args: string[]) {
     match: { type: 'string' }, 'broadcast-url': { type: 'string' }, 'live-events': { type: 'string' }, api: { type: 'string' },
     port: { type: 'string' }, host: { type: 'string' }, 'allow-remote': { type: 'boolean' },
     target: { type: 'string' }, 'slot-offset': { type: 'string' }, lead: { type: 'string' }, anticipation: { type: 'string' },
-    playcast: { type: 'boolean' }, 'no-tv-debug': { type: 'boolean' }, profile: { type: 'string' },
+    playcast: { type: 'boolean' }, watch: { type: 'string' }, 'no-tv-debug': { type: 'boolean' }, profile: { type: 'string' },
     out: { type: 'string' }, label: { type: 'string' }, entities: { type: 'string' }, 'max-reconnects': { type: 'string' },
   } });
   const liveEventsUrl = values['live-events'] ?? env('LIVE_EVENTS_URL');
   if (!liveEventsUrl) throw new Error('No live-events URL. Pass --live-events http://localhost:3000 or set LIVE_EVENTS_URL (docker compose --profile live up -d live-events).');
   if (!values.match && !values['broadcast-url']) throw new Error('Give --match <deadlock match id> or --broadcast-url <url>.');
+  const watch = values.watch ?? (values.playcast ? 'broadcast' : null);
+  if (watch !== null && watch !== 'broadcast' && watch !== 'lobby') throw new Error('--watch must be broadcast or lobby');
+  if (values.playcast && watch === 'lobby') throw new Error('--playcast loads the broadcast, so it can\'t go with --watch lobby');
   const port = values.port === undefined ? null : Number(values.port);
   if (port !== null && (!Number.isInteger(port) || port < 1 || port > 65535)) throw new Error('--port must be 1-65535');
   const num = (name: string, v: string | undefined, fallback: number | null) => {
     if (v === undefined) return fallback;
     const n = Number(v); if (!Number.isFinite(n)) throw new Error(`--${name} must be a number`); return n;
   };
-  const target = values.target ?? 'slot';
-  if (target !== 'slot' && target !== 'name') throw new Error('--target must be slot or name');
+  const target = values.target ?? 'topbar';
+  if (target !== 'topbar' && target !== 'slot' && target !== 'name') throw new Error('--target must be topbar, slot or name');
   const offset = num('slot-offset', values['slot-offset'], 0)!;
   if (!Number.isInteger(offset)) throw new Error('--slot-offset must be a whole number');
   const anticipation = num('anticipation', values.anticipation, 1.5)!;
@@ -190,10 +216,11 @@ async function spectate(args: string[]) {
     },
     host: values.host ?? '127.0.0.1', port, allowRemote: !!values['allow-remote'],
     profile: values.profile ? loadProfile(userPath(values.profile)) : DEFAULT_PROFILE,
-    targeting: target === 'name' ? { by: 'name' } : { by: 'slot', offset },
+    targeting: target === 'name' ? { by: 'name' } : { by: target, offset },
     leadSec: num('lead', values.lead, null), anticipationSec: anticipation,
-    playcast: !!values.playcast, tvDebug: !values['no-tv-debug'], signal: stopSignal(),
+    playcast: !!values.playcast, picture: watch, tvDebug: !values['no-tv-debug'], signal: stopSignal(),
     thisPc: pcAccounts(systemSteamReader()),
+    cutCfg: port === null ? dryRunCut() : null,
   });
   process.exit(sent >= 0 ? 0 : 1);
 }
@@ -209,6 +236,85 @@ async function start(args: string[]) {
   process.exit(code);
 }
 
+function keybinds(args: string[]) {
+  const { values } = parseArgs({ args, options: { write: { type: 'boolean' }, force: { type: 'boolean' }, 'deadlock-dir': { type: 'string' } } });
+  const dir = values['deadlock-dir'] ? userPath(values['deadlock-dir']) : findDeadlock(systemSteamReader());
+  console.log(`Numpad keys for the cuts (observer.cfg binds them; whether the top bar runs in player_slot order is unverified, gate G4):\n${keyTable()}\n`);
+  if (!dir) throw new Error('Couldn\'t find Deadlock through Steam. Pass --deadlock-dir <Deadlock\'s folder>.');
+  const io = { exists: existsSync, readText: (p: string) => (existsSync(p) ? readFileSync(p, 'utf8') : null), writeText: (p: string, t: string) => writeFileSync(p, t) };
+  const word = { missing: 'not there', current: 'there, up to date', outdated: 'there, from an older version', foreign: 'there, but not written by this tool' } as const;
+  if (!values.write) {
+    const s = keybindsStatus(dir, io);
+    console.log(`${s.cfg}: ${word[s.state]}\n${s.off}: ${word[s.offState]}\n${s.cut}: ${s.cutState === 'foreign' ? word.foreign : s.cutState === 'missing' ? word.missing : 'there'}`);
+    if (!keybindsReady(s)) console.log('\n--write puts them there.');
+    return;
+  }
+  const s = installKeybinds(dir, io, !!values.force);
+  console.log(`Wrote ${s.cfg}, ${s.off} and ${s.cut}.
+
+In the game's console, type once:  exec observer
+A dry run (spectate without --port) then rewrites ${s.cut} with each cut: press numpad + to make it.
+The binds stay in your key settings (Steam Cloud syncs them) until:  exec observer_off`);
+}
+
+async function fetchtest(args: string[]) {
+  const { values } = parseArgs({ args, options: {
+    'broadcast-url': { type: 'string' }, match: { type: 'string' }, recording: { type: 'string' }, out: { type: 'string' }, api: { type: 'string' },
+    count: { type: 'string' }, parallel: { type: 'string' }, rounds: { type: 'string' }, 'no-reconnect': { type: 'boolean' },
+  } });
+  const int = (name: string, v: string | undefined, fallback: number, lo: number, hi: number) => {
+    if (v === undefined) return fallback;
+    const n = Number(v);
+    if (!Number.isInteger(n) || n < lo || n > hi) throw new Error(`--${name} must be a whole number from ${lo} to ${hi}`);
+    return n;
+  };
+  const count = int('count', values.count, 6, 2, 30);
+  const parallel = int('parallel', values.parallel, 3, 2, 8);
+  const rounds = int('rounds', values.rounds, 2, 1, 5);
+
+  const recPath = values.recording ? userPath(values.recording) : newestRecording(userPath(values.out ?? 'recordings'));
+  let rec: RecordingInfo | null = recPath ? await readRecordingInfo(recPath) : null;
+  let url = values['broadcast-url'] ?? null;
+  if (!url && values.match) {
+    console.log(`Asking for the broadcast address of match ${values.match} (rate limited: about 6 lookups per hour without an API key)…`);
+    const found = await lookupBroadcastUrl(values.api ?? env('DEADLOCK_API_URL') ?? 'https://api.deadlock-api.com', values.match, env('DEADLOCK_API_KEY'));
+    if (!found.url) throw new Error(`No broadcast address (${found.status}): ${found.body || 'empty answer'}`);
+    url = found.url;
+  }
+  if (!url) {
+    if (!rec?.broadcastUrl) {
+      throw new Error(rec
+        ? `${rec.path} doesn't say which broadcast it recorded. Pass --broadcast-url <url> (the spectator prints it in its playcast line) or --match <id>.`
+        : 'No recording to take the broadcast from. Start the spectator first, or pass --broadcast-url <url> (the spectator prints it in its playcast line) or --match <id>.');
+    }
+    url = rec.broadcastUrl;
+    console.log(`Broadcast from the newest recording, ${rec.path}${rec.startedAt ? ` (started ${new Date(rec.startedAt).toLocaleTimeString()})` : ''}.`);
+  }
+  if (!isBroadcastHost(url)) throw new Error(`Only Valve broadcast addresses (*.steamcontent.com, *.valve.net) can be tested, got ${url}`);
+  const same = (a: string, b: string) => a.replace(/\/$/, '') === b.replace(/\/$/, '');
+  if (rec && (!rec.broadcastUrl || !same(rec.broadcastUrl, url))) {
+    console.log(`${rec.path} is from another broadcast, so live-events' speed can't be compared.`);
+    rec = null;
+  }
+  let speed: LiveEventsSpeed | null = null;
+  if (rec) {
+    console.log("Reading it for live-events' speed over its last 2 minutes…");
+    speed = await liveEventsSpeed(rec.path);
+  }
+  console.log(`Timing downloads: ${rounds} round${rounds === 1 ? '' : 's'} of ${count} fragments, one at a time and ${parallel} at once. About a minute or two. It shares this PC's connection with live-events and the game, which may slow them for a moment.\n`);
+  const result = await runFetchTest({ broadcastUrl: url, count, parallel, rounds, reconnect: !values['no-reconnect'], signal: stopSignal(), log: (s) => console.log(s) });
+  console.log(`\n${formatFetchTest(result, { parallel, liveEvents: speed, recording: rec?.path ?? null, now: Date.now() })}`);
+  if (result.problem) process.exitCode = 1;
+}
+
+/** observer_cut.cfg for a dry run, when the numpad binds are in Deadlock's cfg folder. */
+function dryRunCut(): string | null {
+  const dir = findDeadlock(systemSteamReader());
+  if (!dir) return null;
+  const s = keybindsStatus(dir, { readText: (p) => (existsSync(p) ? readFileSync(p, 'utf8') : null) });
+  return keybindsReady(s) ? s.cut : null;
+}
+
 async function main() {
   loadDotEnv();
   const [cmd, ...rest] = process.argv.slice(2);
@@ -219,6 +325,8 @@ async function main() {
     case 'replay': return replay(rest);
     case 'spectate': return spectate(rest);
     case 'start': return start(rest);
+    case 'keybinds': return keybinds(rest);
+    case 'fetchtest': return fetchtest(rest);
     case undefined: case 'help': case '--help': case '-h': console.log(HELP); return;
     default: console.error(`Unknown command "${cmd}".\n\n${HELP}`); process.exitCode = 1;
   }

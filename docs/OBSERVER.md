@@ -5,7 +5,7 @@ The director decides **who the spectator camera should show and why**. It runs i
 - on recorded telemetry (replay, §1), to test and tune it;
 - live on every match the server tracks (shadow mode, §6, with a staff console). This sends no camera commands;
 - as a **standalone spectator** (§7): a command-line agent on the observer PC that moves a real spectator client's camera with
-  `spec_player`. It needs only live-events and the client, not the PUG server.
+  `citadel_spectate_topbar_player` (or `spec_player`). It needs only live-events and the client, not the PUG server.
 
 Background and the reasoning behind the design: [SMART_OBSERVER_FEASIBILITY.md](SMART_OBSERVER_FEASIBILITY.md) §6–§7.
 Recording real matches: [OBSERVER_TEST_KIT.md](OBSERVER_TEST_KIT.md).
@@ -275,15 +275,19 @@ root (or run `npm run observer -- start`). It installs dependencies on the first
    opened the port. That launch had no `-condebug`, so its log couldn't say why. **Second try (same PC, later that month):**
    started with `-netconport 2121 -condebug` and `-vconsole -vconport 29000`, the game spectated a lobby match while listening
    on neither port (only on one other local port), and its log had no line about either console. Until a console opens, only the
-   dry run works.
+   dry run works, with a person making each printed cut on the numpad (offered here when you choose the dry run; see "Without a
+   console" below).
 3. **The match.** Two ways:
    - **Follow this PC's client** (the default): spectate a match in the Deadlock client and the spectator starts for it, stops when
      the client leaves the match, and starts again for the next one. It needs the game started with `-condebug` (below).
    - **Type a match ID** (Enter reuses the last one) and say how the client watches: the agent loads the broadcast (`playcast`,
-     best, since the camera can then be timed to the picture), or someone joined it as a spectator.
+     best, since the camera can then be timed to the picture), you load the broadcast yourself (the Watch tab, or `playcast` in
+     the console), or from a lobby spectator slot. A dry run asks where you watch: the broadcast or a lobby spectator slot. A
+     lobby slot holds every cut (see "Telemetry behind the picture" below).
 
 Then the spectator starts. Settings are kept in `observer-settings.json` at the repo root (not committed): live-events address,
-console port, slot offset or name targeting, anticipation, a fixed picture delay, output folder, profile, last match, how to pick
+console port, targeting (`topbar`, `slot` or `name`) and its offset, anticipation, a fixed picture delay, how the client watches
+(`watch`: `playcast`, `broadcast` or `lobby`; the older `spectator` reads as `lobby`), output folder, profile, last match, how to pick
 the match (`matchFrom`: `client` or `typed`) and Deadlock's folder (`deadlockDir`; found through Steam when null). A correction
 typed during a run (`:offset`, `:target`) is saved there for next time. `DEADLOCK_API_KEY` stays in `.env`.
 
@@ -294,7 +298,9 @@ starts afresh at each launch. It only reads the file, opening it for each read (
 doing whenever that changes: Deadlock isn't running; running without its log (restart it with `-condebug`); in the menu or
 hideout; joining match N; in match N, joined through a lobby or matchmaking (the spectator starts, and the roster check below
 decides); watching match N, loaded another way (the spectator starts). When the telemetry of a match ends, or the spectator
-refused it, it isn't started again for that match. Ctrl+C or `:quit` ends it.
+refused it, it isn't started again for that match. Ctrl+C or `:quit` ends it. A match joined through a lobby is taken to be
+watched from a spectator slot, so its cuts are held; one loaded another way is taken to be the broadcast (**unverified**: what
+the Watch tab writes to the log, below). `:watch` corrects either during the run.
 
 It uses these lines, read from two real logs (November 2026): a match played, and a private lobby's match watched from its
 spectator slot. The lines are the launch options (`[CommandLine]`), the match server ticket
@@ -331,7 +337,8 @@ If the PC's Steam accounts can't be found, it says that nothing checks this. Eit
 npm run observer -- spectate --match <deadlock match id> --port 2121
 ```
 
-Without `--port` it's a dry run: everything runs and the commands it would send are printed, but nothing is sent.
+Without `--port` it's a dry run: everything runs and the commands it would send are printed, but nothing is sent. When the
+numpad binds are in Deadlock's cfg folder, it also rewrites `observer_cut.cfg` there with each cut (next section).
 
 | Option | Effect |
 |---|---|
@@ -339,10 +346,11 @@ Without `--port` it's a dry run: everything runs and the commands it would send 
 | `--live-events <url>` | live-events base URL (or `LIVE_EVENTS_URL`) |
 | `--port <n>` | The client's netcon port. Omit for a dry run |
 | `--host <h>` / `--allow-remote` | netcon has no password, so only this PC is accepted unless `--allow-remote` |
-| `--target slot\|name` / `--slot-offset <n>` | How `spec_player` names a hero: telemetry's `player_slot` (default, plus an offset), or the player's name. **Unverified (G4):** check once with the probe's `:walk` |
+| `--target topbar\|slot\|name` / `--slot-offset <n>` | How the camera command names a hero. `topbar` (default): `citadel_spectate_topbar_player <player_slot + offset>`, the Nth hero on the top bar (1–12, left to right), which the game's own spectator keys use. `slot`: `spec_player <player_slot + offset>`. `name`: `spec_player "<name>"`. **Unverified (G4):** that the top bar runs in `player_slot` order; check it once (below) |
 | `--lead <sec>` | The picture delay by hand. Otherwise measured (below) |
 | `--anticipation <sec>` | Cut this long before the action reaches the picture (default 1.5) |
-| `--playcast` | Send `playcast "<url>"` once the console answers |
+| `--playcast` | Send `playcast "<url>"` once the console answers (the picture is then the broadcast) |
+| `--watch broadcast\|lobby` | Where the picture comes from: the broadcast (playcast, the Watch tab) or a lobby spectator slot, which holds every cut. Unset: unknown, checked like the broadcast |
 | `--no-tv-debug` | Don't send `tv_debug 1` |
 | `--profile <file>` / `--out <dir>` / `--label <name>` | As for `replay` and `record` |
 
@@ -357,6 +365,55 @@ seconds short of it, so the camera arrives just before the action. The picture d
   anticipation absorbs it;
 - **`--lead` or `:lead <sec>`.** Of marks and a fixed lead, the one given last counts.
 
+A dry run assumes 0 s (each cut is printed as its telemetry arrives) until one of these replaces it.
+
+### Telemetry behind the picture
+
+Timing only works while telemetry is ahead of the picture. It wasn't on a private lobby match watched from its spectator slot
+(November 2026, measured once, at one moment): the slot showed tick 64744; the broadcast's newest tick was 62619 (about 33 s
+behind it), and the tick where it starts a new viewer 61083 (about 57 s behind); the telemetry was at 56666 (about 126 s behind,
+and growing). Each cut came about two minutes after the action.
+
+**Why it falls behind** (two recordings, November 2026). live-events doesn't start at the match's start: it starts at the fragment
+where Valve starts a new viewer, then downloads one 3 s fragment at a time, never more than one at once. In both recordings the
+relay was in Chicago (about 243 ms ping from the PC that ran them; a `/sync` round trip took about 530 ms). Each fragment's events
+arrived in one short burst, then nothing until the next fragment, so parsing and the director waited on downloads; the director
+replays the whole match in 17 s. In busy stretches a fragment took up to about 6 s to arrive, half of real time, and the telemetry
+only gained ground during a pause, when fragments are small. **Inferred** from that timing, not measured: the per-fragment
+download time and what limits it (the long route, the connection, or Docker's networking). Reconnecting starts again where Valve
+starts a new viewer, but in a busy stretch it falls behind again.
+
+**Finding the limit: `observer fetchtest`.** While the spectator runs, double-click `observer-fetchtest.cmd` at the repo root (or
+run `npm run observer -- fetchtest`). It takes the broadcast from the newest recording and works out from it how fast live-events
+got the telemetry over the last 2 minutes. Then it downloads the 6 fragments just behind where Valve starts a viewer, one at a time
+as live-events does and then 3 at once, in two rounds, and times what a new live-events connection downloads first (the start data
+and a full snapshot). It takes a minute or two, shares the connection with live-events and the game meanwhile, and reads only the
+public broadcast. 1.25× real time or faster counts as keeping up, judged on the slower round. It ends with one of:
+
+- one at a time keeps up but live-events didn't: the limit is on live-events' side (Docker's networking is the likely cause);
+- one at a time keeps up, and so did live-events (or there's no recording to compare with): run it again in a busy stretch;
+- only several at once keep up: each download waits on the round trip, and a proxy that downloads ahead would fix it;
+- even several at once don't: this PC's connection is the limit, and live-events would have to run nearer the relay.
+
+`--broadcast-url`, `--match`, `--recording`, `--count`, `--parallel`, `--rounds` and `--no-reconnect` change what it tests. **Not
+run on a live match yet.**
+
+So the agent compares the telemetry's tick with the broadcast's `/sync` answers (polled every 5 s; both are server ticks, which
+keep counting through a pause), and holds the director's cuts (`late`) with the numbers:
+
+- **The broadcast** (`playcast`, the Watch tab, or not said): held while the telemetry is more than 3 s behind where the broadcast
+  starts a viewer (the median of the last five answers), released under 1.5 s. A viewer who loaded the broadcast is about there,
+  unless their playback stalled. **Unverified** that the Watch tab starts viewers at that tick, as other Source 2 broadcasts do.
+- **A lobby spectator slot**: always held. It plays the match's own server, ahead of the broadcast the telemetry comes from, so
+  each cut would come after the action; watch through the broadcast instead and type `:watch broadcast`.
+
+Console playback ticks and a lead you set (`--lead`, `:lead`) measure the picture itself, so they override this. Enter marks
+don't, and aren't taken while it holds: a mark can only be matched to a kill telemetry has already sent, so with telemetry behind,
+it would match an earlier kill and give a wrong delay. `:take` still goes out. In a dry run, `observer_cut.cfg` is reset to "no
+cut yet" whenever the agent holds, so numpad + can't cut to a target the director has stopped standing behind. Without a
+broadcast address (the deadlock-api lookup failed) there are no `/sync` answers, and only a lobby slot is held. `:status` and the
+30 s status line show the gap.
+
 ### When it holds
 
 The agent sends nothing, and whoever is at the keyboard keeps the camera, while any of these is true. It prints why.
@@ -364,22 +421,50 @@ The agent sends nothing, and whoever is at the keyboard keeps the camera, while 
 | Hold | Why |
 |---|---|
 | `operator` | You typed `:pause` (`:resume` hands it back) |
-| `link` | The console hasn't answered the agent's `echo` check, or refused `spec_player`. The check repeats every 10 s, so a hung game stops it |
+| `link` | The console hasn't answered the agent's `echo` check, or refused the camera command. The check repeats every 10 s, so a hung game stops it |
 | `telemetry` / `director` | No telemetry yet, or it stopped (the director suspends) |
 | `stalled` | The client printed a playback error, or its playback ticks stopped (`:resume` once the picture moves again) |
 | `sync` | The picture delay is unknown |
-| `late` | Telemetry arrives more than 3 s after the picture: a real-time lobby spectator, which this telemetry can't direct |
-| `target` | Telemetry hasn't sent the hero's slot (or name) yet |
+| `late` | Telemetry is behind the picture: the measured delay says it arrives more than 3 s after the picture, the broadcast's `/sync` shows it behind where viewers start, or the client watches from a lobby spectator slot (above) |
+| `target` | Telemetry hasn't sent the hero's slot (or name) yet, or the slot plus the offset has no place on the top bar (1–12) |
 | `roster` | The opening roster is still being checked for this PC's Steam accounts (above). Blocks `:take` and the keyboard too |
 
 An operator `:take` only needs the console (and the roster check): it names a hero, so it goes out at once even before the delay
 is known.
 
+### Without a console: the numpad
+
+While the console stays shut (G3), a person makes the cuts. `npm run observer -- keybinds --write` (or `observer start` when you
+pick the dry run) writes three files into Deadlock's `game/citadel/cfg` folder, never replacing ones it didn't write:
+
+- `observer.cfg`: binds numpad 1–9 to the top bar's heroes 1–9 (`citadel_spectate_topbar_player 1`–`9`), numpad 0 to 10, . to 11
+  and Enter to 12, and numpad + to `exec observer_cut`. Type `exec observer` in the game's console once; the binds stay in the key
+  settings (Steam Cloud syncs them).
+- `observer_off.cfg`: `exec observer_off` removes those binds.
+- `observer_cut.cfg`: the director's latest cut. A dry run rewrites it whole on each cut (a temporary file renamed over it), and
+  resets it to "no cut yet" when a run starts and ends.
+
+Each printed cut then names the key: `DRY RUN, not sent: citadel_spectate_topbar_player 7   → press numpad + (or numpad 7)`.
+Numpad + always makes the latest cut, so the person needn't read the number, and it also works with `slot` and `name` targeting.
+The key names come from Deadlock's own `inputsystem.dll`.
+
+**Checking G4 with the keys:** in a dry run, type `:roster` to list each hero's `player_slot`, then press numpad 1 to Enter in the
+game and note who each shows. If numpad n shows the hero with slot n, the default is right; if it's always one off, `:offset 1`
+or `:offset -1`; if the order is unrelated, `:target slot` or `:target name` (with the cut key, numpad +). **Unverified until tried in the game:** that `exec` reads the file again on each press (a community tool,
+gustavijavi/deadlock-director, reports it does), and which of `KP_DEL`/`KP_DECIMAL` is the numpad's ".". The picture delay in a
+dry run is assumed 0 s unless `--lead` or the settings give one, so cuts print as soon as the telemetry has them, and the check
+for telemetry behind the picture (above) still holds them.
+
+Pressing numpad + from a program (Windows `SendInput` to the focused game) would make this automatic. It isn't built: Steam's
+Subscriber Agreement has an automation clause (section 4.C) against scripts, bots and macros, and Valve hasn't said whether a
+spectator tool is fine. That's for the observer account's owner to decide.
+
 ### Keys
 
 Type, then Enter: Enter alone (kill on screen), `:pause`, `:resume`, `:take <slot|name|hero>`, `:release`, `:lock`, `:unlock`,
-`:lead <sec|auto>`, `:offset <n>` and `:target slot|name` (when the camera shows a different player than the one named ON AIR),
-`:status`, `:roster`, `:playcast`, `!<console command>`, `:help`, `:quit`. Closing the input doesn't stop it, so it
+`:lead <sec|auto>`, `:offset <n>` and `:target topbar|slot|name` (when the camera shows a different player than the one named ON AIR),
+`:watch broadcast|lobby` (where the picture comes from), `:status`, `:roster`, `:playcast` (also makes the picture the
+broadcast), `!<console command>`, `:help`, `:quit`. Closing the input doesn't stop it, so it
 can run unattended; `:quit` or Ctrl+C does.
 
 ### What it leaves behind
@@ -390,15 +475,17 @@ The telemetry (a recording, like `record`) and a console log in the probe's form
 ### Safety
 
 - It only uses the console the game exposes (netcon), the public delayed broadcast and live-events: no injection, no game memory.
+  The numpad fallback adds cfg files in Deadlock's cfg folder, which the game runs only when a person types or presses their key.
 - Its terminal shows telemetry ahead of the picture, and who is about to die. Run it only on a staff observer PC, never on the PC of
   anyone on either roster, and keep the observer account a spectator. The roster check (above) only knows the Steam accounts that
   signed in on this PC; it backs this rule up and doesn't replace it.
-- It reads the game's log file and Steam's account list; it changes neither.
+- It reads the game's log file and Steam's account list; it changes neither. The only files it writes in the game's folder are
+  the three `observer*.cfg` files above.
 
 ### Tested so far
 
-Unit tests (`observer.spectator.test.ts`, synthetic data) cover the sync clock, the agent's holds and timing, targeting, and the
-netcon check against local fake consoles; `observer.start.test.ts` covers the launcher with Docker, Steam and the keyboard faked.
+Unit tests (`observer.spectator.test.ts`, synthetic data) cover the sync clock, the agent's holds and timing (the broadcast
+check and a lobby slot's hold included), targeting, and the netcon check against local fake consoles; `observer.start.test.ts` covers the launcher with Docker, Steam and the keyboard faked.
 `observer.cmd` was also run against the fake observer PC with typed answers, with and without a console. An end-to-end run against a fake observer PC (synthetic stream, fake netcon console with
 a picture 4 s behind) measured the delay at 4.0 s from playback ticks, cut 1.4 to 1.5 s before each action, and had both kills on
 screen. With Enter marks it held until the first mark, then covered the next kill.
@@ -408,6 +495,10 @@ made-up log lines in the real format. `observer.cmd` in follow mode ran against 
 the spectator for a spectated match, stopped it when the client left, never started it for a match the PC played, started it for
 the next spectated match, and the keyboard answered only with the hold during the roster check. A test with a fake console checks
 that the spectator never connects to it while the roster check holds, or at all when this PC plays.
+
+`observer.fetchtest.test.ts` runs the download test against a fake relay (which fragments, how many at once, the verdicts) and on
+made-up recordings. On the real PC it read the last match's 23-minute recording in a few seconds (live-events at 1.06× real time
+over its last 2 minutes, 180 s behind the newest tick) and reported that match's broadcast had ended.
 
 On a real PC (November 2026) it found Deadlock and both Steam accounts through Steam. It read the logs of a played match and of a
 private lobby match watched from a spectator slot. In that lobby match, a dry run (typed match ID) passed the roster check from
@@ -424,19 +515,22 @@ and G5 are open.
 
 | Piece | Depends on |
 |---|---|
-| A run of `spectate` against a real client | G3 (no console opened on the one PC tried, twice), G4 (slot numbering), G5 (picture delay) |
+| A run of `spectate` against a real client | G3 (no console opened on the one PC tried, twice), G4 (top bar order), G5 (picture delay) |
 | Following the client through a whole real match | A run on a lobby match (its log is known); other ways of watching are unverified |
 | Decision log in the database | Nothing |
 | Shot kinds as commands (POV/chase/overhead) | The matching console commands are unverified |
+| Pressing the cut key from a program | Steam's automation clause (Subscriber Agreement 4.C); the observer account owner's decision |
 | Joining a match automatically with a bot account | Steam and game coordinator automation; not planned |
 
 ## Files
 
 `apps/server/src/observer/` — `frames.ts`, `engagements.ts`, `scoring.ts`, `director.ts`, `camera.ts`, `profiles.ts`, `metrics.ts`,
 `run.ts`, `replay.ts`, `service.ts`, `access.ts`, the spectator agent's `netcon.ts`, `sync.ts`, `agent.ts`, `spectate.ts` and its
-launcher `start.ts` (with `gamelog.ts` for the game's log and `steam.ts` for Steam's folders and accounts), and the `replay`,
-`spectate` and `start` commands in `cli.ts`. `observer.cmd` at the repo root runs `start`. The listener hook is in
+launcher `start.ts` (with `gamelog.ts` for the game's log, `steam.ts` for Steam's folders and accounts, and `keybinds.ts` for the
+numpad fallback), `fetchtest.ts` for the broadcast download test, and the `replay`, `spectate`, `start`, `keybinds` and
+`fetchtest` commands in `cli.ts`. `observer.cmd` at the repo root runs `start`, and `observer-fetchtest.cmd` runs `fetchtest`. The listener hook is in
 `live/ingestor.ts` (`LiveListener`), the routes and the WebSocket topic in `app.ts`, the access rule in `auth/rbac.ts`
 (`observerDenial`). Tests with synthetic, labelled fixtures in `apps/server/test/observer.director.test.ts`,
-`observer.service.test.ts`, `observer.spectator.test.ts`, `observer.start.test.ts` and `observer.follow.test.ts`. The console is
+`observer.service.test.ts`, `observer.spectator.test.ts`, `observer.start.test.ts`, `observer.follow.test.ts`,
+`observer.keybinds.test.ts` and `observer.fetchtest.test.ts`. The console is
 `apps/web/src/pages/ObserverConsole.vue`.

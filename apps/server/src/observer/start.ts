@@ -3,8 +3,10 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, resolve } from 'node:path';
 import { createInterface } from 'node:readline/promises';
+import type { Picture } from './agent.js';
 import type { Targeting } from './camera.js';
 import { ClientTracker, consoleTrouble, describeSituation, LogTail, situation, type ClientState } from './gamelog.js';
+import { CUT_CFG, CUT_KEY, foreignFiles, installKeybinds, KEYBINDS_CFG, keybindsReady, keybindsStatus, UNBINDS_CFG } from './keybinds.js';
 import { NetconLink } from './netcon.js';
 import { DEFAULT_PROFILE, loadProfile } from './profiles.js';
 import { isBroadcastHost } from './record.js';
@@ -30,13 +32,17 @@ export interface ObserverSettings {
   liveEventsUrl: string;
   /** The port Deadlock opens its console on (`-netconport`). */
   port: number;
-  target: 'slot' | 'name';
+  target: 'topbar' | 'slot' | 'name';
   slotOffset: number;
   anticipationSec: number;
   /** A fixed picture delay in seconds; null measures it. */
   leadSec: number | null;
-  /** How the observer client watches: the agent loads the broadcast (`playcast`), or someone joined as a spectator. */
-  watch: 'playcast' | 'spectator';
+  /**
+   * How the observer client watches: the spectator loads the broadcast (`playcast`), someone loaded the broadcast
+   * (`broadcast`: the Watch tab, or playcast typed in the console), or someone took a lobby spectator slot (`lobby`,
+   * which runs ahead of the broadcast telemetry comes from, so cuts are held). The old value `spectator` reads as `lobby`.
+   */
+  watch: 'playcast' | 'broadcast' | 'lobby';
   lastMatch: string | null;
   /** Recordings and console logs, relative to the settings file. */
   outDir: string;
@@ -49,7 +55,7 @@ export interface ObserverSettings {
 }
 
 export const DEFAULT_SETTINGS: ObserverSettings = {
-  liveEventsUrl: 'http://localhost:3000', port: 2121, target: 'slot', slotOffset: 0, anticipationSec: 1.5, leadSec: null,
+  liveEventsUrl: 'http://localhost:3000', port: 2121, target: 'topbar', slotOffset: 0, anticipationSec: 1.5, leadSec: null,
   watch: 'playcast', lastMatch: null, outDir: 'recordings', profile: null, matchFrom: 'client', deadlockDir: null,
 };
 
@@ -70,11 +76,13 @@ export function loadSettings(path: string): { settings: ObserverSettings; existe
   const int = (lo: number, hi: number) => (v: unknown) => Number.isInteger(v) && (v as number) >= lo && (v as number) <= hi;
   take('liveEventsUrl', (v) => typeof v === 'string' && /^https?:\/\/\S+$/.test(v), 'an http(s) address');
   take('port', int(1, 65535), 'a port number');
-  take('target', (v) => v === 'slot' || v === 'name', '"slot" or "name"');
+  take('target', (v) => v === 'topbar' || v === 'slot' || v === 'name', '"topbar", "slot" or "name"');
   take('slotOffset', int(-20, 20), 'a whole number');
   take('anticipationSec', (v) => typeof v === 'number' && v >= 0 && v <= 30, 'seconds (0 to 30)');
   take('leadSec', (v) => v === null || (typeof v === 'number' && Number.isFinite(v)), 'seconds or null');
-  take('watch', (v) => v === 'playcast' || v === 'spectator', '"playcast" or "spectator"');
+  // "spectator" (before broadcast and lobby were told apart) meant a slot in the lobby, the safe reading: cuts are held.
+  if (r.watch === 'spectator') r.watch = 'lobby';
+  take('watch', (v) => v === 'playcast' || v === 'broadcast' || v === 'lobby', '"playcast", "broadcast" or "lobby"');
   take('lastMatch', (v) => v === null || typeof v === 'string', 'a match ID or null');
   take('outDir', (v) => typeof v === 'string' && v.trim().length > 0, 'a folder');
   take('profile', (v) => v === null || (typeof v === 'string' && v.trim().length > 0), 'a profile file or null');
@@ -113,6 +121,7 @@ export interface StartDeps {
   sleep(ms: number): Promise<void>;
   exists(path: string): boolean;
   readText(path: string): string | null;
+  writeText(path: string, text: string): void;
   /** Whether deadlock.exe runs on this PC; null when that can't be checked here. */
   gameRunning(): boolean | null;
   platform: NodeJS.Platform;
@@ -246,6 +255,32 @@ export async function ensureConsole(port: number, d: StartDeps, waitSec = 180, g
   }
 }
 
+/**
+ * For a dry run: the numpad binds (keybinds.ts) let a person make each printed cut with one key. Writes them only when asked.
+ * Returns observer_cut.cfg's path when the binds are in place, for the dry run to rewrite with each cut.
+ */
+export async function offerKeybinds(deadlockDir: string, d: StartDeps): Promise<string | null> {
+  const k = keybindsStatus(deadlockDir, d);
+  const load = () => {
+    d.log(`  In the game's console, type "exec observer" once. Then press ${CUT_KEY.label} on each cut the dry run prints (or the slot's key it`);
+    d.log('  shows). "exec observer_off" removes the binds.');
+  };
+  if (keybindsReady(k)) { d.log(`  The numpad binds (${KEYBINDS_CFG}) are in Deadlock's cfg folder.`); load(); return k.cut; }
+  const theirs = foreignFiles(k);
+  if (theirs.length) {
+    d.log(`  ${theirs.join(' and ')} ${theirs.length > 1 ? 'are' : 'is'} in Deadlock's cfg folder but this tool didn't write ${theirs.length > 1 ? 'them' : 'it'}, so the numpad`);
+    d.log('  binds aren\'t set up. "npm run observer -- keybinds --write --force" replaces it.');
+    return null;
+  }
+  d.log(`  A dry run prints each cut for a person to make. ${k.state === 'missing' ? 'Numpad binds' : 'Newer numpad binds'} make each one a single key.`);
+  const c = await choose(d, [`Write the numpad binds (${KEYBINDS_CFG}, ${UNBINDS_CFG}, ${CUT_CFG}) into Deadlock's cfg folder`, 'No, only print the cuts'], 0);
+  if (c !== 0) return null;
+  try { installKeybinds(deadlockDir, d); } catch (e) { d.log(`  Not written: ${(e as Error).message}`); return null; }
+  d.log(`  Wrote them to ${k.dir}.`);
+  load();
+  return k.cut;
+}
+
 export async function askMatch(last: string | null, d: StartDeps): Promise<{ matchId?: string; broadcastUrl?: string; value: string }> {
   for (;;) {
     const a = (await d.ask(`  Deadlock match ID${last ? ` [Enter for ${last}]` : ''}: `)).trim() || last || '';
@@ -288,6 +323,7 @@ export async function runStart(o: StartOptions): Promise<number> {
   const con = await ensureConsole(s.port, d, 180, game);
   if (con === 'quit') { d.endQuestions(); return 1; }
   const dry = con === 'dry';
+  const cutCfg = dry && deadlockDir ? await offerKeybinds(deadlockDir, d) : null;
 
   d.log('\n3/3  The match');
   let follow = false;
@@ -302,42 +338,54 @@ export async function runStart(o: StartOptions): Promise<number> {
   }
   if (!follow) {
     m = await askMatch(s.lastMatch, d);
+    const lobbyChoice = 'From a lobby spectator slot (cuts are held: it runs ahead of the broadcast the telemetry comes from)';
     if (!dry) {
       d.log('  How does the observer client watch it?');
-      const w = await choose(d, ['Load the broadcast for me (playcast). Best: the camera can be timed to the picture', 'I\'ve joined the match as a spectator myself'], s.watch === 'playcast' ? 0 : 1);
-      s.watch = w === 0 ? 'playcast' : 'spectator';
+      const w = await choose(d, [
+        'Load the broadcast for me (playcast). Best: the camera can be timed to the picture',
+        'I load the broadcast myself (the Watch tab, or playcast in the console)',
+        lobbyChoice,
+      ], s.watch === 'playcast' ? 0 : s.watch === 'broadcast' ? 1 : 2);
+      s.watch = w === 0 ? 'playcast' : w === 1 ? 'broadcast' : 'lobby';
+    } else {
+      d.log('  Where do you watch it? (cuts wait while telemetry is behind your picture)');
+      const w = await choose(d, ['The broadcast (the Watch tab, or playcast in the console)', lobbyChoice], s.watch === 'lobby' ? 1 : 0);
+      // "playcast" also plays the broadcast, and stays the choice for runs with the console.
+      if (w === 1) s.watch = 'lobby';
+      else if (s.watch === 'lobby') s.watch = 'broadcast';
     }
     s.lastMatch = m.value;
   }
   saveSettings(o.settingsPath, s);
   d.endQuestions();
 
-  const options = (match: { matchId?: string; broadcastUrl?: string }, playcast: boolean, signal: AbortSignal | undefined): SpectateOptions => ({
+  const options = (match: { matchId?: string; broadcastUrl?: string }, playcast: boolean, picture: Picture, signal: AbortSignal | undefined): SpectateOptions => ({
     stream: {
       matchId: match.matchId, broadcastUrl: match.broadcastUrl, liveEventsUrl: s.liveEventsUrl, apiUrl: o.apiUrl, apiKey: o.apiKey,
       outDir: resolve(dir, s.outDir), syncPoll: true, maxReconnects: 20,
     },
     host: '127.0.0.1', port: dry ? null : s.port, allowRemote: false,
     profile: s.profile ? loadProfile(resolve(dir, s.profile)) : DEFAULT_PROFILE,
-    targeting: s.target === 'name' ? { by: 'name' } : { by: 'slot', offset: s.slotOffset },
+    targeting: s.target === 'name' ? { by: 'name' } : { by: s.target, offset: s.slotOffset },
     leadSec: s.leadSec, anticipationSec: s.anticipationSec,
-    playcast, tvDebug: true, signal, thisPc,
+    playcast, picture, tvDebug: true, signal, thisPc, cutCfg,
     onTargeting: (t: Targeting) => {
       // A correction typed during the run (:offset, :target) is kept for next time.
-      s.target = t.by; if (t.by === 'slot') s.slotOffset = t.offset;
+      s.target = t.by; if (t.by !== 'name') s.slotOffset = t.offset;
       saveSettings(o.settingsPath, s);
       return `saved in ${o.settingsPath}`;
     },
   });
   d.log('');
   if (follow) {
-    return followClient(game!, d, o.signal, (matchId, signal) => {
+    return followClient(game!, d, o.signal, (matchId, signal, kind) => {
       s.lastMatch = matchId; saveSettings(o.settingsPath, s);
-      // The client already shows the match (someone spectated it), so no playcast.
-      return o.spectate(options({ matchId }, false, signal));
+      // The client already shows the match (someone spectated it), so no playcast. Joined through a lobby, it watches
+      // from a spectator slot; loaded another way, it's taken to be the broadcast (the Watch tab; unverified).
+      return o.spectate(options({ matchId }, false, kind === 'formed' ? 'lobby' : 'broadcast', signal));
     }, thisPc.ids.length > 0 || thisPc.names.length > 0);
   }
-  await o.spectate(options(m!, !dry && s.watch === 'playcast', o.signal));
+  await o.spectate(options(m!, !dry && s.watch === 'playcast', s.watch === 'lobby' ? 'lobby' : 'broadcast', o.signal));
   return 0;
 }
 
@@ -351,7 +399,7 @@ const hhmmss = () => new Date().toTimeString().slice(0, 8);
  */
 export async function followClient(
   game: GameWatch, d: StartDeps, signal: AbortSignal | undefined,
-  run: (matchId: string, signal: AbortSignal) => Promise<Partial<SpectateResult> | void>,
+  run: (matchId: string, signal: AbortSignal, kind: 'formed' | 'watching') => Promise<Partial<SpectateResult> | void>,
   rosterCheck: boolean,
 ): Promise<number> {
   d.log('Following the client on this PC: spectate a match in Deadlock and the spectator starts; it stops when the client');
@@ -380,7 +428,7 @@ export async function followClient(
       }, 1000);
       d.log(`${hhmmss()}  Starting the spectator for match ${matchId}.${sit.kind === 'formed' ? ' It checks the match roster first and does nothing unless it shows this PC isn\'t playing.' : ''}\n`);
       let r: Partial<SpectateResult> | void;
-      try { r = await run(matchId, ac.signal); } finally { clearInterval(watcher); signal?.removeEventListener('abort', outer); }
+      try { r = await run(matchId, ac.signal, sit.kind); } finally { clearInterval(watcher); signal?.removeEventListener('abort', outer); }
       const by = r?.stoppedBy ?? 'stream';
       if (signal?.aborted || by === 'operator') return 0;
       if (left) d.log(`\n${hhmmss()}  The client left match ${matchId}, so the spectator stopped.`);
@@ -451,6 +499,7 @@ export function systemDeps(): StartDeps {
     sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
     exists: existsSync,
     readText: (path) => { try { return readFileSync(path, 'utf8'); } catch { return null; } },
+    writeText: (path, text) => writeFileSync(path, text),
     gameRunning: () => {
       if (process.platform !== 'win32') return null;
       const r = spawnSync('tasklist', ['/FI', 'IMAGENAME eq deadlock.exe', '/NH', '/FO', 'CSV'], { encoding: 'utf8', windowsHide: true });

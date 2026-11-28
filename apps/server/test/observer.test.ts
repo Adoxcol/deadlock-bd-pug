@@ -228,6 +228,23 @@ describe('observer record', () => {
     expect(JSON.stringify(raw)).not.toContain('SECRET');
   });
 
+  it('hands each /sync answer to onSync, with its receipt time', async () => {
+    const ac = new AbortController(); const got: Array<{ body: Record<string, unknown>; at: number }> = [];
+    const f = (async (url: string, init?: RequestInit) => {
+      if (url.endsWith('/sync')) return new Response(JSON.stringify({ tick: 6400, maxtick: 7936, tps: 64 }), { status: 200 });
+      // A stream that stays open until the run stops.
+      return new Response(new ReadableStream({ start(c) { init?.signal?.addEventListener('abort', () => c.close(), { once: true }); } }), { status: 200 });
+    }) as typeof fetch;
+    const before = Date.now();
+    await runRecord({
+      broadcastUrl: 'https://a.steamcontent.com/tv/1', liveEventsUrl: 'http://le', apiUrl: 'https://api.test', outDir: tmp(), syncPoll: true, maxReconnects: 0,
+      fetchImpl: f, log: () => {}, signal: ac.signal, onSync: (body, at) => { got.push({ body, at }); ac.abort(); },
+    });
+    expect(got).toHaveLength(1);
+    expect(got[0]!.body).toEqual({ tick: 6400, maxtick: 7936, tps: 64 });
+    expect(got[0]!.at).toBeGreaterThanOrEqual(before);
+  });
+
   it('only accepts broadcast hosts live-events accepts', () => {
     expect(isBroadcastHost('https://dist1-ord1.steamcontent.com/tv/1')).toBe(true);
     expect(isBroadcastHost('http://x.valve.net/tv')).toBe(true);

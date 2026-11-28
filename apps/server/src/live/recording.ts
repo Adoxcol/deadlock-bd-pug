@@ -89,6 +89,22 @@ export interface ReadStats { lines: number; malformed: number; truncated: boolea
  * A truncated gzip (the recorder was killed) yields everything up to the last flush and sets `stats.truncated`.
  */
 export async function* readRecording(path: string, stats: ReadStats = { lines: 0, malformed: 0, truncated: false }): AsyncGenerator<RecordedLine> {
+  for await (const line of readRecordingLines(path, stats)) {
+    if (!line.trim()) continue;
+    stats.lines++;
+    try {
+      const o = JSON.parse(line) as Partial<RecordedLine>;
+      if (typeof o.t === 'number' && typeof o.e === 'string') { yield { t: o.t, e: o.e, d: o.d }; continue; }
+    } catch { /* counted below */ }
+    stats.malformed++;
+  }
+}
+
+/**
+ * A recording's raw lines, unparsed (for scans of big recordings that only need a few fields). A file the recorder is
+ * still writing reads up to its last flush, like a truncated one, and sets `stats.truncated`.
+ */
+export async function* readRecordingLines(path: string, stats: Pick<ReadStats, 'truncated'> = { truncated: false }): AsyncGenerator<string> {
   const input = createReadStream(path);
   let src: AsyncIterable<Buffer> = input;
   if (path.endsWith('.gz')) {
@@ -99,23 +115,13 @@ export async function* readRecording(path: string, stats: ReadStats = { lines: 0
   }
   const dec = new TextDecoder();
   let buf = '';
-  const parse = (line: string): RecordedLine | null => {
-    if (!line.trim()) return null;
-    stats.lines++;
-    try {
-      const o = JSON.parse(line) as Partial<RecordedLine>;
-      if (typeof o.t === 'number' && typeof o.e === 'string') return { t: o.t, e: o.e, d: o.d };
-    } catch { /* counted below */ }
-    stats.malformed++;
-    return null;
-  };
   try {
     for await (const chunk of src) {
       buf += dec.decode(chunk, { stream: true });
       let nl: number;
       while ((nl = buf.indexOf('\n')) >= 0) {
-        const r = parse(buf.slice(0, nl)); buf = buf.slice(nl + 1);
-        if (r) yield r;
+        const line = buf.slice(0, nl); buf = buf.slice(nl + 1);
+        yield line;
       }
     }
   } catch (e) {
@@ -123,7 +129,9 @@ export async function* readRecording(path: string, stats: ReadStats = { lines: 0
     if (!code.startsWith('Z_')) throw e;
     stats.truncated = true;
     buf = ''; // a partial last line after a cut-off gzip is not trustworthy
+  } finally {
+    input.destroy(); // also when the reader stops early
   }
-  const r = parse(buf + dec.decode());
-  if (r) yield r;
+  const rest = buf + dec.decode();
+  if (rest) yield rest;
 }

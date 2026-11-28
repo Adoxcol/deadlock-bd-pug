@@ -11,12 +11,20 @@ import { TICKS_PER_SECOND } from './frames.js';
  *  - console: "Tick: N. playcast:" lines the client prints (may need `tv_debug 1`; unverified). Measured all the time.
  *  - the operator: Enter when a kill appears on the observer screen (matched to the newest kill telemetry received),
  *    or a fixed `--lead` / `:lead`. Whichever was given last counts.
+ *  - an assumption: a dry run takes 0 (each cut is printed as its telemetry arrives).
  * With none of them the clock is unknown, and the agent holds its commands rather than guess.
+ *
+ * Separately, the broadcast's `/sync` answers say how far the telemetry trails the broadcast itself (`behindBroadcast`),
+ * which the agent uses to stop cuts that would come after the action.
  */
-export type SyncSource = 'console' | 'marks' | 'fixed';
+export type SyncSource = 'console' | 'marks' | 'fixed' | 'assumed';
 
 export interface SyncOptions {
   fixedLeadSec?: number | null;
+  /** A lead taken for granted, not measured (a dry run's 0). Anything measured or set replaces it. */
+  assumedLeadSec?: number | null;
+  /** A `/sync` answer older than this no longer counts. */
+  syncStaleSec?: number;
   /** A mark is matched to a kill received at most this long before it. */
   markWindowSec?: number;
   /** How far `edge` is carried forward between telemetry bursts. */
@@ -28,11 +36,24 @@ export interface SyncOptions {
 }
 
 const median = (xs: number[]) => { const s = [...xs].sort((a, b) => a - b); const m = s.length >> 1; return s.length % 2 ? s[m]! : (s[m - 1]! + s[m]!) / 2; };
+const num = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
+
+/** How far the telemetry trails the broadcast, in seconds (positive: behind). */
+export interface BroadcastGap {
+  /** Behind the tick where the broadcast starts a new viewer (`/sync` `tick`). */
+  joinSec: number;
+  /** Behind the newest tick the broadcast holds (`/sync` `maxtick`), when it said. */
+  newestSec: number | null;
+  samples: number;
+}
 
 export class PlaybackClock {
   /** Tick → game-time offsets as telemetry sent them (they change when the game pauses). */
   private offsets: Array<{ tick: number; offset: number }> = [];
   private newest: { time: number; at: number } | null = null;
+  private newestTick: { tick: number; at: number } | null = null;
+  private syncs: Array<{ joinSec: number; newestSec: number | null; at: number }> = [];
+  private assumed: number | null;
   private kills: Array<{ time: number; at: number }> = [];
   private consoleLeads: number[] = [];
   private markLeads: number[] = [];
@@ -44,6 +65,7 @@ export class PlaybackClock {
   constructor(private o: SyncOptions = {}) {
     this.fixed = o.fixedLeadSec ?? null;
     this.manual = this.fixed === null ? null : 'fixed';
+    this.assumed = o.assumedLeadSec ?? null;
   }
 
   /** One telemetry payload's tick and game time, received at `at`. */
@@ -54,7 +76,29 @@ export class PlaybackClock {
       if (!last || (tick > last.tick && Math.abs(offset - last.offset) > 0.05)) this.offsets.push({ tick, offset });
       if (this.offsets.length > 5000) this.offsets.splice(0, 1000);
     }
+    if (tick !== null && (!this.newestTick || tick >= this.newestTick.tick)) this.newestTick = { tick, at };
     if (time !== null && (!this.newest || time >= this.newest.time)) this.newest = { time, at };
+  }
+
+  /**
+   * One `/sync` answer of the broadcast, received at `at`. Its `tick` is where the broadcast starts a new viewer and
+   * `maxtick` the newest tick it holds. They are server ticks like the telemetry's (both keep counting through a pause),
+   * so the gap is measured in ticks, with the telemetry's newest tick carried forward like `edge`.
+   */
+  broadcastSync(body: Record<string, unknown>, at: number) {
+    const join = num(body.tick); const max = num(body.maxtick); const tps = num(body.tps) ?? TICKS_PER_SECOND;
+    if (join === null || !this.newestTick || tps <= 0) return;
+    const tel = this.newestTick.tick + Math.min(this.o.maxExtrapolateSec ?? 5, Math.max(0, (at - this.newestTick.at) / 1000)) * tps;
+    this.syncs.push({ joinSec: (join - tel) / tps, newestSec: max === null ? null : (max - tel) / tps, at });
+    if (this.syncs.length > (this.o.samples ?? 5)) this.syncs.shift();
+  }
+
+  /** How far the telemetry trails the broadcast (the median of the recent `/sync` answers), or null without a recent one. */
+  behindBroadcast(now: number): BroadcastGap | null {
+    const fresh = this.syncs.filter((s) => now - s.at <= (this.o.syncStaleSec ?? 20) * 1000);
+    if (!fresh.length) return null;
+    const newest = fresh.map((s) => s.newestSec).filter((x): x is number => x !== null);
+    return { joinSec: median(fresh.map((s) => s.joinSec)), newestSec: newest.length ? median(newest) : null, samples: fresh.length };
   }
 
   /** A kill telemetry reported, for matching marks. */
@@ -129,6 +173,7 @@ export class PlaybackClock {
     if (this.consoleFresh(now) && this.consoleLeads.length) return { sec: median(this.consoleLeads), source: 'console', samples: this.consoleLeads.length };
     if (this.manual === 'fixed' && this.fixed !== null) return { sec: this.fixed, source: 'fixed', samples: 1 };
     if (this.manual === 'marks' && this.markLeads.length) return { sec: median(this.markLeads), source: 'marks', samples: this.markLeads.length };
+    if (this.assumed !== null) return { sec: this.assumed, source: 'assumed', samples: 0 };
     return null;
   }
 

@@ -19,7 +19,7 @@ class FakeLink implements AgentLink {
 let fakeNow = 0;
 
 /** Plays the synthetic match through an agent on a fake clock (receipt time = 1000 ms + game time), ticking every 100 ms. */
-function play(o: { leadSec?: number | null; targeting?: Targeting; link?: FakeLink; untilMs?: number; agent?: SpectatorAgent; fromMs?: number } = {}) {
+function play(o: { leadSec?: number | null; targeting?: Targeting; link?: FakeLink; untilMs?: number; agent?: SpectatorAgent; fromMs?: number; each?: (now: number) => void } = {}) {
   const link = o.link ?? new FakeLink();
   const notes: AgentNote[] = [];
   const agent = o.agent ?? new SpectatorAgent({
@@ -31,7 +31,7 @@ function play(o: { leadSec?: number | null; targeting?: Targeting; link?: FakeLi
   let i = 0;
   for (let now = o.fromMs ?? 0; now <= until; now += 100) {
     while (i < lines.length && lines[i]!.t <= now) { const l = lines[i++]!; if (l.t > (o.fromMs ?? -1)) agent.event(l.e, l.d as Record<string, unknown>, l.t); }
-    fakeNow = now; agent.tick(now);
+    fakeNow = now; o.each?.(now); agent.tick(now);
   }
   return { agent, link, notes, sent: notes.filter((n): n is Extract<AgentNote, { kind: 'sent' }> => n.kind === 'sent') };
 }
@@ -75,6 +75,25 @@ describe('observer playback clock (synthetic telemetry)', () => {
     c.telemetry(null, 60, 60_000);
     expect(c.mark(60_000)).toBeNull(); // the only kill is older than the 30 s window
   });
+
+  it('measures how far telemetry trails the broadcast from its /sync answers, in ticks', () => {
+    const c = new PlaybackClock({ assumedLeadSec: 0 });
+    expect(c.lead(0)).toMatchObject({ source: 'assumed', sec: 0 });
+    c.broadcastSync({ tick: 6400, maxtick: 7000, tps: 64 }, 1000);
+    expect(c.behindBroadcast(1000)).toBeNull(); // no telemetry tick yet to compare it with
+    c.telemetry(64 * 50, 50, 10_000);
+    // 2 s later the telemetry is taken to be at tick 64 × 52; the broadcast starts viewers at 64 × 102 and holds 64 × 130.
+    c.broadcastSync({ tick: 64 * 102, maxtick: 64 * 130, tps: 64 }, 12_000);
+    expect(c.behindBroadcast(12_000)).toEqual({ joinSec: 50, newestSec: 78, samples: 1 });
+    c.broadcastSync({ tick: 'soon' }, 13_000); // not a tick: ignored
+    expect(c.behindBroadcast(13_000)!.samples).toBe(1);
+    expect(c.behindBroadcast(40_000)).toBeNull(); // older than 20 s
+    // Anything measured or set replaces the assumption.
+    c.setFixed(4);
+    expect(c.lead(0)).toMatchObject({ source: 'fixed', sec: 4 });
+    c.setFixed(null);
+    expect(c.lead(0)).toMatchObject({ source: 'assumed' });
+  });
 });
 
 describe('observer camera targeting', () => {
@@ -85,6 +104,11 @@ describe('observer camera targeting', () => {
     expect(targetCommand({ by: 'name' }, { slot: 7, name: 'Cy' })).toBe('spec_player "Cy"');
     expect(targetCommand({ by: 'name' }, { slot: 7, name: 'a"; quit' })).toBeNull();
     expect(targetCommand({ by: 'name' }, undefined)).toBeNull();
+    // The top bar has places 1-12 only.
+    expect(targetCommand({ by: 'topbar', offset: 0 }, { slot: 7, name: 'Cy' })).toBe('citadel_spectate_topbar_player 7');
+    expect(targetCommand({ by: 'topbar', offset: -1 }, { slot: 1, name: 'Cy' })).toBeNull();
+    expect(targetCommand({ by: 'topbar', offset: 1 }, { slot: 12, name: 'Cy' })).toBeNull();
+    expect(targetCommand({ by: 'topbar', offset: 0 }, { slot: null, name: 'Cy' })).toBeNull();
   });
 });
 
@@ -119,6 +143,69 @@ describe('observer spectator agent (synthetic match, fake console)', () => {
     const { link, agent } = play({ leadSec: -6, untilMs: 12_000 });
     expect(link.sent).toEqual([]);
     expect(agent.hold?.reason).toBe('late');
+  });
+
+  /** An agent as a dry run makes it (the lead assumed 0), with `/sync` answers placing the broadcast `aheadSec(now)` ahead of the telemetry. */
+  const watching = (picture: 'broadcast' | 'lobby' | null, o: { leadSec?: number } = {}) => {
+    const link = new FakeLink(); const notes: AgentNote[] = [];
+    const clock = new PlaybackClock({ assumedLeadSec: 0, fixedLeadSec: o.leadSec ?? null });
+    const agent = new SpectatorAgent({ profile: DEFAULT_PROFILE, link, targeting: { by: 'slot', offset: 0 }, clock, picture, onNote: (n) => notes.push(n), now: () => fakeNow });
+    // The synthetic telemetry's tick is 64 × (receipt ms − 1000) / 1000; the broadcast holds 24 s more than where it starts a viewer.
+    const sync = (aheadSec: (now: number) => number) => (now: number) => {
+      if (now % 1000) return;
+      const join = ((now - 1000) / 1000 + aheadSec(now)) * 64;
+      clock.broadcastSync({ tick: Math.round(join), maxtick: Math.round(join + 24 * 64), tps: 64 }, now);
+    };
+    return { link, notes, agent, sync, holds: () => notes.filter((n): n is Extract<AgentNote, { kind: 'hold' }> => n.kind === 'hold') };
+  };
+
+  it('holds while the broadcast starts viewers ahead of the telemetry, and drives once the telemetry catches up', () => {
+    const w = watching('broadcast');
+    play({ agent: w.agent, link: w.link, untilMs: 8000, each: w.sync(() => 60) });
+    expect(w.link.sent).toEqual([]);
+    expect(w.agent.hold).toMatchObject({ reason: 'late', note: expect.stringMatching(/^telemetry is 60 s behind where Valve's broadcast starts a viewer/) });
+    // Said once, not again each time the gap moves by a second.
+    expect(w.holds().filter((n) => n.hold.reason === 'late')).toHaveLength(1);
+    // The kill on screen hasn't arrived, so a mark would match an earlier one.
+    expect(w.agent.mark(8000)).toEqual({ refused: expect.stringMatching(/60 s behind the broadcast/) });
+    expect(w.agent.clock.lead(8000)).toMatchObject({ source: 'assumed' });
+    // live-events catches up: the broadcast now starts viewers 20 s behind the telemetry (the median of 5 answers turns at the third).
+    play({ agent: w.agent, link: w.link, fromMs: 8000, untilMs: 14_000, each: w.sync(() => -20) });
+    expect(w.notes.some((n) => n.kind === 'driving' && n.at >= 10_000 && n.at < 11_000)).toBe(true);
+    expect(w.link.sent.length).toBeGreaterThan(0);
+    expect(w.agent.status().broadcast).toMatchObject({ joinSec: expect.closeTo(-20, 0), newestSec: expect.closeTo(4, 0) });
+  });
+
+  it('lets a lead the operator set override the broadcast check, but not an unknown picture', () => {
+    const set = watching(null, { leadSec: 2 });
+    play({ agent: set.agent, link: set.link, untilMs: 8000, each: set.sync(() => 60) });
+    expect(set.link.sent.length).toBeGreaterThan(0);
+    const unknown = watching(null);
+    play({ agent: unknown.agent, link: unknown.link, untilMs: 8000, each: unknown.sync(() => 60) });
+    expect(unknown.agent.hold?.reason).toBe('late');
+    expect(unknown.link.sent).toEqual([]);
+  });
+
+  it('always holds the cuts for a lobby spectator slot, takes still go out, and :watch broadcast lets it drive', () => {
+    const w = watching('lobby');
+    play({ agent: w.agent, link: w.link, untilMs: 6000 });
+    expect(w.link.sent).toEqual([]);
+    expect(w.agent.hold).toMatchObject({ reason: 'late', note: expect.stringMatching(/lobby spectator slot.*ahead of Valve's broadcast/) });
+    expect(w.agent.hold!.note).not.toMatch(/newest tick/); // no /sync answers, so no numbers
+    expect(w.agent.mark(6000)).toEqual({ refused: expect.stringMatching(/lobby spectator slot is ahead/) });
+    w.agent.command({ kind: 'take', target: 4 }, 6000);
+    expect(w.link.sent).toEqual(['spec_player 8']);
+    w.agent.command({ kind: 'release' }, 6100);
+    expect(w.agent.hold?.reason).toBe('late');
+    play({ agent: w.agent, link: w.link, fromMs: 6100, untilMs: 8000, each: w.sync(() => 30) });
+    expect(w.agent.hold!.note).toMatch(/it's also 54 s behind the broadcast's newest tick/);
+    w.agent.setPicture('broadcast', 8000);
+    expect(w.agent.hold?.reason).toBe('late'); // the broadcast check now: 30 s behind where it starts a viewer
+    const fresh = watching('lobby');
+    play({ agent: fresh.agent, link: fresh.link, untilMs: 6000 });
+    fresh.agent.setPicture('broadcast', 6000);
+    expect(fresh.agent.hold).toBeNull();
+    expect(fresh.link.sent).toHaveLength(1);
   });
 
   it("sends nothing until the console answers, then the current target", () => {
@@ -182,6 +269,13 @@ describe('observer spectator agent (synthetic match, fake console)', () => {
     agent.consoleLine("Unknown command 'spec_player'", 17_100);
     agent.tick(17_100);
     expect(agent.hold?.reason).toBe('link');
+    expect(agent.hold?.note).toMatch(/refused spec_player/);
+
+    // The top bar command is a camera command too.
+    const top = play({ untilMs: 6000 }).agent;
+    top.consoleLine('Unknown command "citadel_spectate_topbar_player"!', 6000);
+    top.tick(6000);
+    expect(top.hold).toMatchObject({ reason: 'link', note: expect.stringMatching(/refused citadel_spectate_topbar_player/) });
   });
 });
 

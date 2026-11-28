@@ -3,6 +3,7 @@ import net from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
+import { CUT_CFG, cfgDir, cutCfg, keybindsCfg, KEYBINDS_CFG, UNBINDS_CFG, unbindsCfg } from '../src/observer/keybinds.js';
 import type { SpectateOptions } from '../src/observer/spectate.js';
 import {
   DEFAULT_SETTINGS, ensureConsole, ensureLiveEvents, loadSettings, probeConsole, runStart, steamRunUrl,
@@ -11,9 +12,10 @@ import {
 
 // The launcher's outside world (Docker, Steam, the game's console, the keyboard) is faked here; nothing real is started.
 
-function fake(o: { answers?: string[]; http?: (call: number) => boolean; exec?: (args: string[]) => Partial<ExecResult>; probes?: ConsoleProbe[] } = {}) {
+function fake(o: { answers?: string[]; http?: (call: number) => boolean; exec?: (args: string[]) => Partial<ExecResult>; probes?: ConsoleProbe[]; files?: Map<string, string>; folders?: string[] } = {}) {
   const log: string[] = []; const asked: string[] = []; const execs: string[][] = []; const opened: string[] = [];
   const answers = [...(o.answers ?? [])]; const probes = o.probes ?? ['verified'];
+  const files = o.files ?? new Map<string, string>(); const folders = o.folders ?? [];
   let http = 0; let probe = 0; let ended = false;
   const deps: StartDeps = {
     ask: async (q) => { asked.push(q); if (!answers.length) throw new Error(`unexpected question: ${q}`); return answers.shift()!; },
@@ -25,12 +27,13 @@ function fake(o: { answers?: string[]; http?: (call: number) => boolean; exec?: 
     openUrl: (u) => opened.push(u),
     probeConsole: async () => probes[Math.min(probe++, probes.length - 1)]!,
     sleep: async () => {},
-    exists: () => false,
-    readText: () => null,
+    exists: (p) => folders.includes(p) || files.has(p),
+    readText: (p) => files.get(p) ?? null,
+    writeText: (p, t) => { files.set(p, t); },
     gameRunning: () => true,
     platform: 'win32',
   };
-  return { deps, log, asked, execs, opened, text: () => log.join('\n'), ended: () => ended };
+  return { deps, log, asked, execs, opened, files, text: () => log.join('\n'), ended: () => ended };
 }
 
 const dirs: string[] = [];
@@ -43,10 +46,13 @@ describe('observer start: settings', () => {
     expect(loadSettings(path)).toEqual({ settings: DEFAULT_SETTINGS, existed: false, problems: [] });
     writeFileSync(path, JSON.stringify({ port: 2200, slotOffset: 1, target: 'nickname', lastMatch: '123' }));
     const r = loadSettings(path);
-    expect(r.settings).toMatchObject({ port: 2200, slotOffset: 1, target: 'slot', lastMatch: '123' });
-    expect(r.problems).toEqual(['"target" should be "slot" or "name", so "slot" is used']);
+    expect(r.settings).toMatchObject({ port: 2200, slotOffset: 1, target: 'topbar', lastMatch: '123' });
+    expect(r.problems).toEqual(['"target" should be "topbar", "slot" or "name", so "topbar" is used']);
     writeFileSync(path, '{ not json');
     expect(loadSettings(path).problems[0]).toMatch(/isn't valid JSON/);
+    // "spectator", from before the broadcast and a lobby slot were told apart, reads as the lobby slot (cuts held).
+    writeFileSync(path, JSON.stringify({ watch: 'spectator' }));
+    expect(loadSettings(path)).toMatchObject({ settings: { watch: 'lobby' }, problems: [] });
   });
 
   it('builds the Steam link that starts Deadlock with the console option', () => {
@@ -125,7 +131,7 @@ describe('observer start: the whole launcher', () => {
     expect(r.code).toBe(0);
     expect(first.text()).toMatch(/isn't a match ID/);
     expect(first.ended()).toBe(true);
-    expect(r.o).toMatchObject({ port: 2121, playcast: true, targeting: { by: 'slot', offset: 0 }, leadSec: null, anticipationSec: 1.5 });
+    expect(r.o).toMatchObject({ port: 2121, playcast: true, picture: 'broadcast', targeting: { by: 'topbar', offset: 0 }, leadSec: null, anticipationSec: 1.5 });
     expect(r.o!.stream).toMatchObject({ matchId: '41234567', liveEventsUrl: 'http://localhost:3000', outDir: join(path, '..', 'recordings') });
     expect(JSON.parse(readFileSync(path, 'utf8'))).toMatchObject({ lastMatch: '41234567', watch: 'playcast' });
 
@@ -133,16 +139,60 @@ describe('observer start: the whole launcher', () => {
     expect(r.o!.onTargeting!({ by: 'slot', offset: -1 })).toMatch(/saved/);
     const second = fake({ answers: ['', '2'] });
     const r2 = await start(path, second);
-    expect(r2.o).toMatchObject({ playcast: false, targeting: { by: 'slot', offset: -1 } });
+    expect(r2.o).toMatchObject({ playcast: false, picture: 'broadcast', targeting: { by: 'slot', offset: -1 } });
     expect(r2.o!.stream.matchId).toBe('41234567');
     expect(second.asked[0]).toMatch(/Enter for 41234567/);
+
+    // From a lobby spectator slot: kept, and the next run offers it again.
+    const r3 = await start(path, fake({ answers: ['', '3'] }));
+    expect(r3.o).toMatchObject({ playcast: false, picture: 'lobby' });
+    expect(JSON.parse(readFileSync(path, 'utf8'))).toMatchObject({ watch: 'lobby' });
+    const again = fake({ answers: ['', ''] });
+    expect((await start(path, again)).o).toMatchObject({ picture: 'lobby' });
   });
 
   it('runs dry without the game, and stops when live-events cannot start', async () => {
-    const dry = await start(tempSettings(), fake({ answers: ['3', '41234567'], probes: ['closed'] }));
-    expect(dry.o).toMatchObject({ port: null, playcast: false });
+    const path = tempSettings();
+    const dry = await start(path, fake({ answers: ['3', '41234567', ''], probes: ['closed'] }));
+    expect(dry.o).toMatchObject({ port: null, playcast: false, picture: 'broadcast' });
+    // Watching the broadcast in a dry run leaves "playcast" as the choice for runs with the console.
+    expect(JSON.parse(readFileSync(path, 'utf8'))).toMatchObject({ watch: 'playcast' });
+    const lobby = await start(path, fake({ answers: ['3', '41234567', '2'], probes: ['closed'] }));
+    expect(lobby.o).toMatchObject({ port: null, picture: 'lobby' });
     const down = fake({ http: () => false, exec: () => ({ missing: true, code: null }) });
     expect(await start(tempSettings(), down)).toEqual({ code: 1, o: null });
+  });
+
+  it('offers the numpad binds for a dry run, and writes them into Deadlock\'s cfg folder only when asked', async () => {
+    const withGame = () => {
+      const path = tempSettings(); const game = join(path, '..', 'Deadlock');
+      writeFileSync(path, JSON.stringify({ deadlockDir: game }));
+      return { path, game, cfg: join(cfgDir(game), KEYBINDS_CFG), off: join(cfgDir(game), UNBINDS_CFG), cut: join(cfgDir(game), CUT_CFG) };
+    };
+    // Dry run, write the binds, type a match ID.
+    const a = withGame();
+    const yes = fake({ answers: ['3', '1', '2', '41234567', ''], probes: ['closed'], folders: [cfgDir(a.game)] });
+    // The dry run gets observer_cut.cfg to rewrite with each cut.
+    expect((await start(a.path, yes)).o).toMatchObject({ port: null, cutCfg: a.cut });
+    expect(yes.files.get(a.cfg)).toBe(keybindsCfg());
+    expect(yes.files.get(a.cut)).toBe(cutCfg(null));
+    expect(yes.files.get(a.off)).toBe(unbindsCfg());
+    expect(yes.text()).toMatch(/exec observer" once/);
+
+    const b = withGame();
+    const no = fake({ answers: ['3', '2', '2', '41234567', ''], probes: ['closed'], folders: [cfgDir(b.game)] });
+    expect((await start(b.path, no)).o).toMatchObject({ port: null, cutCfg: null });
+    expect(no.files.size).toBe(0);
+
+    // Already there: nothing asked. Someone else's observer.cfg: left alone, nothing asked.
+    const c = withGame();
+    const there = fake({ answers: ['3', '2', '41234567', ''], probes: ['closed'], files: new Map([[c.cfg, keybindsCfg()], [c.off, unbindsCfg()]]) });
+    expect((await start(c.path, there)).o).toMatchObject({ cutCfg: c.cut });
+    expect(there.text()).toMatch(/numpad binds \(observer\.cfg\) are in Deadlock's cfg folder/);
+    const theirs = fake({ answers: ['3', '2', '41234567', ''], probes: ['closed'], files: new Map([[c.cfg, 'bind KP_1 "say hi"\n']]) });
+    expect((await start(c.path, theirs)).o).toMatchObject({ cutCfg: null });
+    expect(theirs.text()).toMatch(/didn't write/);
+    expect(theirs.files.get(c.cfg)).toBe('bind KP_1 "say hi"\n');
   });
 });
 

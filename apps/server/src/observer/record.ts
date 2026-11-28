@@ -29,6 +29,8 @@ export interface RecordOptions {
   onEvent?: (name: string, data: Record<string, unknown>, receiptMs: number) => void;
   /** The broadcast URL, once known. */
   onBroadcastUrl?: (url: string) => void;
+  /** Each `/sync` answer that is a JSON object, with its receipt time (needs `syncPoll` and a broadcast URL). */
+  onSync?: (body: Record<string, unknown>, receiptMs: number) => void;
 }
 
 /** live-events only accepts broadcast URLs on these hosts (mirrors its validate_broadcast_url). */
@@ -114,6 +116,9 @@ export async function runRecord(o: RecordOptions): Promise<RecordResult> {
         let body: unknown = text.slice(0, 500);
         try { body = JSON.parse(text); } catch { /* keep text */ }
         rec.note('_sync', { status: r.status, ms: Date.now() - started, body });
+        if (r.ok && body && typeof body === 'object' && !Array.isArray(body) && o.onSync) {
+          try { o.onSync(body as Record<string, unknown>, Date.now()); } catch (e) { log(`sync handler failed: ${(e as Error).message}`); }
+        }
       } catch (e) { rec.note('_sync', { status: 'error', ms: Date.now() - started, error: (e as Error).message }); }
     };
     void poll();

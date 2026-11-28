@@ -1,28 +1,30 @@
+import { renameSync, writeFileSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 import { parseEntityEventName } from '../live/normalize.js';
 import { gameClock } from './analyze.js';
-import { SpectatorAgent, type AgentLink, type AgentNote } from './agent.js';
-import type { Targeting } from './camera.js';
+import { SpectatorAgent, type AgentLink, type AgentNote, type Picture } from './agent.js';
+import { TOPBAR_COMMAND, type Targeting } from './camera.js';
+import { CUT_KEY, KEYBINDS_CFG, keyFor, writeCut } from './keybinds.js';
 import { formatReplay, heroName } from './replay.js';
 import { NetconLink, type NetconState } from './netcon.js';
 import { ProbeLog } from './probe.js';
 import type { DirectorConfig } from './profiles.js';
 import { runRecord, type RecordOptions } from './record.js';
 import { sameAccount, type PcAccounts } from './steam.js';
-import { PlaybackClock } from './sync.js';
+import { PlaybackClock, type BroadcastGap } from './sync.js';
 
 /**
  * `observer spectate`: the Smart Observer as a standalone spectator. Run it on the observer PC next to a Deadlock
  * client that a human or a bot account has joined as a spectator (or that plays the broadcast with `playcast`).
  *
- *   live-events (SSE) ──► recorder ──► director ──► sync queue ──► `spec_player` over netcon ──► observer client
+ *   live-events (SSE) ──► recorder ──► director ──► sync queue ──► camera command over netcon ──► observer client
  *
  * It needs no PUG server, database or Redis: only live-events and the client's console. Every run also saves the raw
  * telemetry (like `observer record`) and a console log in the probe's format, so `observer analyze --probe` can
  * measure the picture delay afterwards and `observer replay` can tune the director on the same match.
  */
 export interface SpectateOptions {
-  stream: Omit<RecordOptions, 'onEvent' | 'onBroadcastUrl' | 'log' | 'tool' | 'signal'>;
+  stream: Omit<RecordOptions, 'onEvent' | 'onBroadcastUrl' | 'onSync' | 'log' | 'tool' | 'signal'>;
   host: string;
   /** netcon port; null is a dry run with no client (commands are printed, never sent). */
   port: number | null;
@@ -33,6 +35,11 @@ export interface SpectateOptions {
   anticipationSec: number;
   /** Send `playcast "<url>"` once the console answers (for a client that watches the broadcast). */
   playcast: boolean;
+  /**
+   * Where the client's (or, in a dry run, the person's) picture comes from: the broadcast or a lobby spectator slot
+   * (agent.ts). Cuts are held while telemetry trails it. Unset: the broadcast with `playcast`, otherwise unknown.
+   */
+  picture?: Picture | null;
   /** Send `tv_debug 1` so the client may print its playback tick (unverified), which makes sync automatic. */
   tvDebug: boolean;
   signal?: AbortSignal;
@@ -45,6 +52,8 @@ export interface SpectateOptions {
    * stops for good if one of them is a player in the match: it never gives a player live information about their own match.
    */
   thisPc?: PcAccounts;
+  /** Dry runs only: observer_cut.cfg in Deadlock's cfg folder, rewritten with each cut for the numpad + key (keybinds.ts). */
+  cutCfg?: string | null;
 }
 
 export interface SpectateResult {
@@ -130,19 +139,51 @@ export const SPECTATE_KEYS = `Keys (type, then Enter):
   :take <slot|name>    show this hero until :release      :lock / :unlock   keep the current hero
   :release             back to the director                :lead <sec>       set the picture delay by hand
   :offset <n>          the camera shows the wrong player? shift the slot number (e.g. :offset 1 or :offset -1)
-  :target name         name players to spec_player instead (:target slot goes back)
+  :target topbar|slot|name   how a hero is named: top bar place, spec_player slot, or spec_player "name"
+  :watch broadcast|lobby     where the picture comes from: the broadcast (playcast, Watch tab) or a lobby spectator slot
   :status   :roster    :playcast    !<console command>     :quit (or Ctrl+C)`;
 
-const targetingText = (t: Targeting) => (t.by === 'slot' ? `spec_player <player_slot${t.offset ? ` ${t.offset > 0 ? '+' : '−'} ${Math.abs(t.offset)}` : ''}>` : 'spec_player "<player name>"');
+const pictureText = (p: Picture | null) => (p === 'broadcast' ? 'the broadcast (playcast or the Watch tab)' : p === 'lobby' ? 'a lobby spectator slot' : 'not said (:watch broadcast or :watch lobby)');
+
+const targetingText = (t: Targeting) => {
+  if (t.by === 'name') return 'spec_player "<player name>"';
+  const slot = `<player_slot${t.offset ? ` ${t.offset > 0 ? '+' : '−'} ${Math.abs(t.offset)}` : ''}>`;
+  return t.by === 'topbar' ? `${TOPBAR_COMMAND} ${slot} (the Nth hero on the top bar)` : `spec_player ${slot}`;
+};
 const wall = (ms = Date.now()) => new Date(ms).toISOString().slice(11, 21);
 const secs = (s: number | null | undefined) => (s === null || s === undefined ? '?' : `${s.toFixed(1)} s`);
 
-/** A link for dry runs: prints what it would send. */
+/** How far telemetry trails the broadcast, for :status and the status line. */
+export function gapText(g: BroadcastGap): string {
+  const join = g.joinSec >= 0 ? `${secs(g.joinSec)} behind` : `${secs(-g.joinSec)} ahead of`;
+  return `telemetry ${join} where the broadcast starts a viewer${g.newestSec === null ? '' : `, ${secs(Math.max(0, g.newestSec))} behind its newest tick`}`;
+}
+
+/**
+ * What a dry run prints for a command: with the numpad key that observer.cfg binds to it, for a person to press. With
+ * `cutKey`, observer_cut.cfg holds the command, so the one cut key works for any command, a name included.
+ */
+export function dryRunLine(command: string, cutKey = false): string {
+  const key = keyFor(command);
+  const press = cutKey ? `${CUT_KEY.label}${key ? ` (or ${key.label})` : ''}` : key?.label;
+  return `DRY RUN, not sent: ${command}${press ? `   → press ${press}` : ''}`;
+}
+
+/** A link for dry runs: prints what it would send, and puts it in observer_cut.cfg when there is one. */
 class DryLink implements AgentLink {
   readonly verified = true;
-  constructor(private log: (s: string) => void) {}
-  send(command: string) { this.log(`${wall()}  DRY RUN, not sent: ${command}`); return true; }
+  constructor(private log: (s: string) => void, private cut: ((command: string) => boolean) | null) {}
+  send(command: string) {
+    const written = this.cut ? this.cut(command) : false;
+    this.log(`${wall()}  ${dryRunLine(command, written)}`);
+    return true;
+  }
 }
+
+/** Rewrites observer_cut.cfg at `path`; false when it couldn't be written. */
+const cutWriter = (path: string) => (command: string | null) => {
+  try { writeCut(path, command, { writeText: (p, t) => writeFileSync(p, t), rename: renameSync }); return true; } catch { return false; }
+};
 
 export async function runSpectate(o: SpectateOptions): Promise<SpectateResult> {
   const log = o.log ?? ((s: string) => console.log(s));
@@ -161,8 +202,11 @@ export async function runSpectate(o: SpectateOptions): Promise<SpectateResult> {
         + '             Watch the match in the client yourself (join as a spectator), or add DEADLOCK_API_KEY to .env and start again.');
       return;
     }
-    if (sendRaw(`playcast "${broadcastUrl}"`)) { playcastSent = true; log(`${wall()}  sent playcast for ${broadcastUrl}`); }
-    else if (!dry) log(`${wall()}  playcast not sent: ${notOpen()}`);
+    if (sendRaw(`playcast "${broadcastUrl}"`)) {
+      playcastSent = true; log(`${wall()}  sent playcast for ${broadcastUrl}`);
+      // The client now plays the broadcast, whatever it showed before.
+      if (agent.picture !== 'broadcast') { agent.setPicture('broadcast'); log(`${wall()}  picture: ${pictureText('broadcast')}`); }
+    } else if (!dry) log(`${wall()}  playcast not sent: ${notOpen()}`);
   };
   const notOpen = () => (link ? "the console hasn't answered its check" : 'the console opens once the roster check passes');
 
@@ -176,15 +220,23 @@ export async function runSpectate(o: SpectateOptions): Promise<SpectateResult> {
       // A take isn't timed to the picture, so how far ahead it went says nothing.
       const late = n.lateSec === null || n.decision.mode === 'manual' ? '' : n.lateSec > 0 ? `, ${secs(n.lateSec)} after the action reached the picture` : `, ${secs(-n.lateSec)} ahead of the picture`;
       log(`${wall(n.at)}  ${gameClock(n.decision.time)}  ON AIR  ${label(n.controller)}  ${n.decision.mode} · ${n.decision.why}  → ${n.command}${late}`);
-    } else if (n.kind === 'hold') log(`${wall(n.at)}  HOLDING (${n.hold.reason}): ${n.hold.note}`);
-    else if (n.kind === 'driving') log(`${wall(n.at)}  DRIVING the camera`);
+    } else if (n.kind === 'hold') {
+      log(`${wall(n.at)}  HOLDING (${n.hold.reason}): ${n.hold.note}`);
+      // The cut key mustn't cut to a target the director has stopped standing behind (it's written again on DRIVING).
+      cut?.(null);
+    } else if (n.kind === 'driving') log(`${wall(n.at)}  DRIVING the camera`);
     else { clog.write('info', `${n.problem}: ${n.line}`); log(`${wall(n.at)}  console: ${n.problem}: ${n.line}`); }
   };
 
-  const agentLink: AgentLink = dry ? new DryLink(log) : { get verified() { return link?.verified ?? false; }, send: (c) => sendRaw(c) };
+  const cut = dry && o.cutCfg ? cutWriter(o.cutCfg) : null;
+  // A cut left from an earlier match would show the wrong player.
+  cut?.(null);
+  const agentLink: AgentLink = dry ? new DryLink(log, cut) : { get verified() { return link?.verified ?? false; }, send: (c) => sendRaw(c) };
   const agent = new SpectatorAgent({
     profile: o.profile, link: agentLink, targeting: o.targeting, anticipationSec: o.anticipationSec, onNote,
-    clock: new PlaybackClock({ fixedLeadSec: o.leadSec ?? (dry ? 0 : null) }),
+    picture: o.picture ?? (o.playcast ? 'broadcast' : null),
+    // A dry run prints each cut as its telemetry arrives; that's an assumption, so the broadcast check still applies.
+    clock: new PlaybackClock({ fixedLeadSec: o.leadSec, assumedLeadSec: dry ? 0 : null }),
   });
   const guard = o.thisPc && (o.thisPc.ids.length || o.thisPc.names.length) ? new PlayerGuard(o.thisPc) : null;
   if (guard) agent.gate = { reason: 'roster', note: "checking that none of this PC's Steam accounts plays in this match" };
@@ -197,7 +249,7 @@ export async function runSpectate(o: SpectateOptions): Promise<SpectateResult> {
     link = new NetconLink({
       host: o.host, port: o.port!, allowRemote: o.allowRemote,
       onLine: (line, at) => { clog.write('out', line); agent.consoleLine(line, at); },
-      onSend: (cmd) => { if (!cmd.startsWith('echo dbd-observer-') && !cmd.startsWith('spec_player')) clog.write('cmd', cmd); },
+      onSend: (cmd) => { if (!cmd.startsWith('echo dbd-observer-') && !cmd.startsWith('spec_player') && !cmd.startsWith(TOPBAR_COMMAND)) clog.write('cmd', cmd); },
       onState: (s: NetconState, note) => {
         clog.write('info', `netcon ${s}: ${note}`);
         log(`${wall()}  console ${s}: ${note}`);
@@ -212,20 +264,30 @@ export async function runSpectate(o: SpectateOptions): Promise<SpectateResult> {
 
   log([
     `Smart Observer spectator. Profile "${o.profile.name}"${o.profile.untuned ? ' (UNTUNED: placeholder numbers until tuned on real recordings)' : ''}.`,
-    dry ? 'DRY RUN: no game console, so commands are printed, never sent.' : `Client console: netcon ${o.host}:${o.port}${guard ? ', opened once the roster check passes' : ''}. Commands are held until it answers a check (whether Deadlock opens netcon is gate G3).`,
-    `Targeting: ${targetingText(o.targeting)}. Unverified (gate G4): if the camera shows a different player than the one named ON AIR, type :offset 1 (or -1), or :target name.`,
+    dry
+      ? `DRY RUN: no game console, so commands are printed, never sent.${cut
+        ? ` Each cut is also written to ${o.cutCfg}: with the numpad binds loaded in the game (type exec observer in its console once), press ${CUT_KEY.label} on each cut.`
+        : o.targeting.by === 'topbar' ? ` With the numpad binds loaded in the game (${KEYBINDS_CFG}: type exec observer in its console once), press the key printed with each cut.` : ''}`
+      : `Client console: netcon ${o.host}:${o.port}${guard ? ', opened once the roster check passes' : ''}. Commands are held until it answers a check (whether Deadlock opens netcon is gate G3).`,
+    `Targeting: ${targetingText(o.targeting)}. Unverified (gate G4): if the camera shows a different player than the one named ON AIR, type :offset 1 (or -1), or :target topbar, slot or name.`,
     guard
       ? `This PC's Steam accounts (${o.thisPc!.names.join(', ') || `${o.thisPc!.ids.length} account(s)`}): nothing is shown or sent until the roster shows none of them plays in this match.`
       : "This PC's Steam accounts weren't found, so nothing checks that this PC isn't playing in the match. Only spectate matches this PC doesn't play.",
-    `Picture delay: ${o.leadSec !== null ? `${o.leadSec} s (--lead)` : dry ? '0 s (dry run)' : 'measured from the client\'s playback ticks if it prints them, otherwise press Enter when a kill appears on screen'}. Cuts arrive ${o.anticipationSec} s before the action.`,
+    `Picture delay: ${o.leadSec !== null ? `${o.leadSec} s (--lead)` : dry ? 'assumed 0 s (dry run: each cut is printed as its telemetry arrives)' : 'measured from the client\'s playback ticks if it prints them, otherwise press Enter when a kill appears on screen'}. Cuts arrive ${o.anticipationSec} s before the action.`,
+    `Picture: ${pictureText(agent.picture)}. ${agent.picture === 'lobby'
+      ? "Cuts are held: a lobby spectator slot runs ahead of Valve's broadcast, which telemetry comes from, so each cut would come after the action. :take still works."
+      : "Cuts are held while the broadcast's /sync shows telemetry behind where it starts a viewer (each cut would come late)."}`,
     '', SPECTATE_KEYS, '', `Console log: ${clog.path}`,
   ].join('\n'));
 
   const timer = setInterval(() => agent.tick(), 100);
   const statusTimer = setInterval(() => {
     const s = agent.status();
-    log(`${wall()}  [status] ${s.hold ? `holding (${s.hold.reason})` : 'driving'} · on air ${s.onAir ? label(s.onAir.controller) : 'nothing yet'} · picture delay ${s.lead ? `${secs(s.lead.sec)} (${s.lead.source})` : 'unknown'} · telemetry ${s.edge === null ? 'none yet' : gameClock(s.edge)} · ${s.sent} cuts`);
+    log(`${wall()}  [status] ${s.hold ? `holding (${s.hold.reason})` : 'driving'} · on air ${s.onAir ? label(s.onAir.controller) : 'nothing yet'} · picture delay ${s.lead ? `${secs(s.lead.sec)} (${s.lead.source})` : 'unknown'} · telemetry ${s.edge === null ? 'none yet' : gameClock(s.edge)}${s.broadcast ? ` · ${gapText(s.broadcast)}` : ''} · ${s.sent} cuts`);
   }, 30_000);
+  const broadcastLine = (g: BroadcastGap | null) => (g
+    ? `${gapText(g)} (${g.samples} /sync answer${g.samples === 1 ? '' : 's'})`
+    : broadcastUrl && o.stream.syncPoll ? 'no recent /sync answer' : 'not checked (no broadcast address to poll /sync)');
 
   const status = () => {
     if (agent.gate) return `holding (${agent.gate.reason}): ${agent.gate.note}`;
@@ -233,7 +295,8 @@ export async function runSpectate(o: SpectateOptions): Promise<SpectateResult> {
     return [
       `on air     ${s.onAir ? `${label(s.onAir.controller)} (${s.onAir.command}, ${secs((Date.now() - s.onAir.at) / 1000)} ago)` : 'nothing sent yet'}`,
       `director   ${d ? `${d.mode} · ${d.action} · ${d.why}${d.shot ? ` · wants ${label(d.shot.target)}` : ''}` : 'no decision yet'}`,
-      `picture    delay ${s.lead ? `${secs(s.lead.sec)} from ${s.lead.source} (${s.lead.samples} sample${s.lead.samples === 1 ? '' : 's'})` : 'unknown'} · showing ${s.clientTime === null ? '?' : gameClock(s.clientTime)} · telemetry at ${s.edge === null ? '?' : gameClock(s.edge)}`,
+      `picture    ${pictureText(s.picture)} · delay ${s.lead ? `${secs(s.lead.sec)} ${s.lead.source === 'assumed' ? '(assumed)' : `from ${s.lead.source} (${s.lead.samples} sample${s.lead.samples === 1 ? '' : 's'})`}` : 'unknown'} · showing ${s.clientTime === null ? '?' : gameClock(s.clientTime)} · telemetry at ${s.edge === null ? '?' : gameClock(s.edge)}`,
+      `broadcast  ${broadcastLine(s.broadcast)}`,
       `camera     ${s.hold ? `holding (${s.hold.reason}): ${s.hold.note}` : 'driving'} · ${s.queued} decision(s) waiting for the picture · ${s.sent} cuts sent`,
       `console    ${dry ? 'dry run' : link ? `${link.state}: ${link.note}` : 'not opened until the roster check passes'} · targeting ${targetingText(agent.targeting)}`,
     ].join('\n');
@@ -257,7 +320,9 @@ export async function runSpectate(o: SpectateOptions): Promise<SpectateResult> {
       // While the roster is being checked (or this PC was found in it), only :quit, :status and :help answer.
       if (agent.gate && !/^:(quit|q|status|help)$/.test(line)) { log(status()); return; }
       if (!line) {
+        // Logged either way: `analyze --probe` matches marks afterwards, with all the telemetry in hand.
         const r = agent.mark(); clog.write('mark', 'kill');
+        if (r && 'refused' in r) { log(`${wall()}  mark not taken: ${r.refused}`); return; }
         log(r ? `${wall()}  mark: kill at ${gameClock(r.killTime)} is on screen, so the picture is ${secs(r.leadSec)} behind telemetry (now ${secs(agent.clock.lead(Date.now())?.sec)})` : `${wall()}  mark: no kill received in the last 30 s to match it to`);
         return;
       }
@@ -280,14 +345,22 @@ export async function runSpectate(o: SpectateOptions): Promise<SpectateResult> {
           agent.setLead(v); log(`Picture delay set to ${v} s.`); break;
         }
         case 'offset': case 'target': {
+          const cur = agent.targeting;
+          const offset = cur.by === 'name' ? 0 : cur.offset;
           const t: Targeting | null = cmd === 'target'
-            ? (arg === 'name' ? { by: 'name' } : arg === 'slot' ? { by: 'slot', offset: agent.targeting.by === 'slot' ? agent.targeting.offset : 0 } : null)
-            : (/^[+-]?\d{1,2}$/.test(arg) ? { by: 'slot', offset: Number(arg) } : null);
-          if (!t) { log(cmd === 'target' ? 'usage: :target slot  or  :target name' : 'usage: :offset <whole number>, e.g. :offset 1 or :offset -1'); break; }
+            ? (arg === 'name' ? { by: 'name' } : arg === 'slot' || arg === 'topbar' ? { by: arg, offset } : null)
+            // An offset keeps the slot or top bar targeting it corrects (name targeting goes back to slots).
+            : (/^[+-]?\d{1,2}$/.test(arg) ? { by: cur.by === 'topbar' ? 'topbar' : 'slot', offset: Number(arg) } : null);
+          if (!t) { log(cmd === 'target' ? 'usage: :target topbar  or  :target slot  or  :target name' : 'usage: :offset <whole number>, e.g. :offset 1 or :offset -1'); break; }
           agent.setTargeting(t);
           const kept = o.onTargeting?.(t);
           log(`${wall()}  targeting: ${targetingText(t)}${kept ? ` (${kept})` : ''}`);
           break;
+        }
+        case 'watch': {
+          const p: Picture | null = arg === 'broadcast' || arg === 'lobby' ? arg : null;
+          if (!p) { log('usage: :watch broadcast  (playcast or the Watch tab)  or  :watch lobby  (a lobby spectator slot)'); break; }
+          agent.setPicture(p); log(`${wall()}  picture: ${pictureText(p)}`); break;
         }
         case 'status': log(status()); break;
         case 'roster': log(guard && !guard.passed ? 'The roster is shown once the check that this PC doesn\'t play in the match passes.' : roster()); break;
@@ -321,11 +394,14 @@ export async function runSpectate(o: SpectateOptions): Promise<SpectateResult> {
         agent.event(name, data, at);
       },
       onBroadcastUrl: (url) => { broadcastUrl = url; if (o.playcast && link?.verified && !playcastSent) playcast(); },
+      onSync: (body, at) => agent.clock.broadcastSync(body, at),
     });
     recording = r.path;
   } finally {
     // `link` is set in a callback, which TypeScript's narrowing doesn't see.
     clearInterval(timer); clearInterval(statusTimer); rl.close(); (link as NetconLink | null)?.stop();
+    // Nothing of this match stays behind the cut key (a roster refusal included).
+    cut?.(null);
     agent.run.finish();
     await clog.close();
   }
